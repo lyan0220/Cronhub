@@ -39,22 +39,26 @@ export default function ScheduleEditor({ value, onChange, timezone, onTimezoneCh
 
   const key = JSON.stringify(value);
   useEffect(() => {
+    // 丢弃旧预览请求，避免快速修改规则时旧结果覆盖新规则的预览。
+    let cancelled = false;
     const t = setTimeout(async () => {
       try {
         const tzParam = effTz ? `&tz=${encodeURIComponent(effTz)}` : "";
         const data = await get<{ times: number[] }>(
           `/api/cron/preview?rule=${encodeURIComponent(key)}${tzParam}`,
         );
+        if (cancelled) return;
         setPreview(data.times.map(ms => ({ ms, text: fmtTimeTz(ms, effTz || null) })));
         setErr("");
         onError(null);
       } catch (e) {
+        if (cancelled) return;
         setPreview([]);
         setErr(errText(e));
         onError(errText(e));
       }
     }, 400); // 防抖
-    return () => clearTimeout(t);
+    return () => { cancelled = true; clearTimeout(t); };
     // 依赖只写 key。onError 是父组件每次渲染新建的内联函数，
     // 加进依赖会让防抖计时器被反复重建，等效于取消防抖。
   }, [key, effTz]);
