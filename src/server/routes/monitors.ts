@@ -185,7 +185,7 @@ monitorRoutes.get("/", async (c) => {
      FROM monitors m
      LEFT JOIN jobs jd ON m.on_down_job_id=jd.id
      LEFT JOIN jobs ju ON m.on_up_job_id=ju.id
-     ORDER BY m.id DESC`,
+     ORDER BY m.enabled DESC, m.id DESC`,
   )
     .bind(now - DAY, now - DAY, now - 7 * DAY, now - 7 * DAY, now - DAY)
     .all();

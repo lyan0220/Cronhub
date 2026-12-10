@@ -98,7 +98,7 @@ function validateJobBody(body: Record<string, unknown>): { ok: true; data: JobIn
 
 jobRoutes.get("/", async (c) => {
   const rows = await c.env.DB.prepare(
-    "SELECT j.*, a.name AS account_name FROM jobs j LEFT JOIN accounts a ON j.account_id=a.id ORDER BY j.id DESC",
+    "SELECT j.*, a.name AS account_name FROM jobs j LEFT JOIN accounts a ON j.account_id=a.id ORDER BY j.enabled DESC, j.id DESC",
   ).all();
   return c.json({ ok: true, data: rows.results ?? [] });
 });

@@ -212,7 +212,9 @@ export default function Monitors() {
   const detail = detailId === null ? null : (list ?? []).find(m => m.id === detailId) ?? null;
 
   // list 为 null（首屏加载中）时 filtered 是空数组，加载骨架屏由 list === null 分支负责
-  const filtered = (list ?? []).filter(m => matchesFilter(m, filter));
+  const filtered = (list ?? [])
+    .filter(m => matchesFilter(m, filter))
+    .sort((a, b) => b.enabled - a.enabled || b.id - a.id);
 
   return (
     <div>

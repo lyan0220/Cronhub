@@ -158,7 +158,9 @@ export default function Jobs() {
   const dirty = !!form && !!snapshot && JSON.stringify(form) !== JSON.stringify(snapshot);
 
   // list 为 null（首屏加载中）时 filtered 是空数组，加载骨架屏由 list === null 分支负责
-  const filtered = (list ?? []).filter(j => accountId === 0 || j.account_id === accountId);
+  const filtered = (list ?? [])
+    .filter(j => accountId === 0 || j.account_id === accountId)
+    .sort((a, b) => b.enabled - a.enabled || b.id - a.id);
   const rowProps = (j: Job) => ({
     job: j,
     lastRun: lastRuns[j.id],
