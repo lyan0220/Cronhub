@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { encryptText, decryptText, tokenFingerprint } from "../crypto";
 import { verifyGithubToken } from "../github";
+import { parseIdParam, parseJsonObject } from "../body";
 import type { AccountRow, Env } from "../types";
 
 const accountRoutes = new Hono<{ Bindings: Env }>();
@@ -24,7 +25,8 @@ accountRoutes.get("/", async (c) => {
 });
 
 accountRoutes.post("/", async (c) => {
-  const body = await c.req.json<{ name?: unknown; token?: unknown; verify?: unknown }>().catch(() => ({}) as never);
+  const body = (await parseJsonObject(c)) as { name?: unknown; token?: unknown; verify?: unknown } | null;
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const token = typeof body.token === "string" ? body.token.trim() : "";
   if (!name || name.length > 100) return c.json({ ok: false, error: "备注名必填（≤100 字）" }, 400);
@@ -53,7 +55,9 @@ accountRoutes.post("/", async (c) => {
 });
 
 accountRoutes.post("/:id/verify", async (c) => {
-  const account = await c.env.DB.prepare("SELECT * FROM accounts WHERE id=?").bind(Number(c.req.param("id"))).first<AccountRow>();
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
+  const account = await c.env.DB.prepare("SELECT * FROM accounts WHERE id=?").bind(id).first<AccountRow>();
   if (!account) return c.json({ ok: false, error: "账号不存在" }, 404);
   const token = await decryptText(account.token_encrypted, c.env.TOKEN_ENC_KEY).catch(() => "");
   if (!token) return c.json({ ok: false, error: "token 解密失败" }, 500);
@@ -70,10 +74,12 @@ accountRoutes.post("/:id/verify", async (c) => {
 });
 
 accountRoutes.put("/:id", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const account = await c.env.DB.prepare("SELECT * FROM accounts WHERE id=?").bind(id).first<AccountRow>();
   if (!account) return c.json({ ok: false, error: "账号不存在" }, 404);
-  const body = await c.req.json<{ name?: unknown; token?: unknown; verify?: unknown }>().catch(() => ({}) as never);
+  const body = (await parseJsonObject(c)) as { name?: unknown; token?: unknown; verify?: unknown } | null;
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
 
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : account.name;
   if (name.length > 100) return c.json({ ok: false, error: "备注名必填（≤100 字）" }, 400);
@@ -102,7 +108,8 @@ accountRoutes.put("/:id", async (c) => {
 });
 
 accountRoutes.delete("/:id", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   // 三条删除必须是原子的：中间失败会留下「runs 删了、job 还在」之类的半删状态
   await c.env.DB.batch([
     c.env.DB.prepare("DELETE FROM runs WHERE job_id IN (SELECT id FROM jobs WHERE account_id=?)").bind(id),

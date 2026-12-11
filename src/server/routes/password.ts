@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { hashPassword, verifyPassword, verifyPasswordHash } from "../crypto";
-import { getAuthState, invalidateAuthState, KEY_PASSWORD_HASH, KEY_SESSION_EPOCH, setSetting } from "../settings";
+import { getAuthState, KEY_PASSWORD_HASH, KEY_SESSION_EPOCH } from "../settings";
+import { parseJsonObject } from "../body";
 import type { Env } from "../types";
 
 // 修改管理员密码。挂在 requireAuth 之后（worker.ts 的 protectedApi），
@@ -8,7 +9,8 @@ import type { Env } from "../types";
 const passwordRoutes = new Hono<{ Bindings: Env }>();
 
 passwordRoutes.post("/", async (c) => {
-  const body = await c.req.json<{ current?: unknown; next?: unknown }>().catch(() => ({}) as never);
+  const body = (await parseJsonObject(c)) as { current?: unknown; next?: unknown } | null;
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
   const current = typeof body.current === "string" ? body.current : "";
   const next = typeof body.next === "string" ? body.next : "";
   if (next.length < 8) return c.json({ ok: false, error: "新密码至少 8 位" }, 400);
@@ -29,7 +31,6 @@ passwordRoutes.post("/", async (c) => {
     c.env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)")
       .bind(KEY_SESSION_EPOCH, String(state.epoch + 1)),
   ]);
-  invalidateAuthState();
   return c.json({ ok: true, data: null });
 });
 

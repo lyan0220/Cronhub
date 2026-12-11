@@ -13,6 +13,7 @@ import triggerRoutes from "./server/routes/trigger";
 import statusRoutes from "./server/routes/status";
 import statusPageRoutes from "./server/routes/status-page";
 import { requireAuth } from "./server/middleware";
+import { SubrequestBudget, WAKE_FETCH_BUDGET } from "./server/budget";
 import { runDueJobs } from "./server/scheduler";
 import { runDueMonitors } from "./server/monitor";
 import { ensureMigrated } from "./server/migrations";
@@ -43,12 +44,39 @@ app.route("/api", protectedApi);
 app.all("/api/*", (c) => c.json({ ok: false, error: "Not Found" }, 404));
 app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 
+const SECURITY_HEADERS: Record<string, string> = {
+  "Content-Security-Policy":
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+  "Strict-Transport-Security": "max-age=31536000",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+  "Cross-Origin-Opener-Policy": "same-origin",
+  "Cross-Origin-Resource-Policy": "same-origin",
+};
+
+function withSecurityHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    if (!headers.has(name)) headers.set(name, value);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export default {
   fetch: (req: Request, env: Env, ctx: ExecutionContext) =>
-    ensureMigrated(env).then(() => app.fetch(req, env, ctx)),
+    ensureMigrated(env)
+      .then(() => app.fetch(req, env, ctx))
+      .then(withSecurityHeaders),
   scheduled: async (_event: ScheduledController, env: Env, ctx: ExecutionContext) => {
     await ensureMigrated(env);
-    await runDueJobs(env, Date.now(), ctx);
-    await runDueMonitors(env, Date.now(), ctx);
+    const budget = new SubrequestBudget(WAKE_FETCH_BUDGET);
+    await runDueJobs(env, Date.now(), ctx, budget);
+    await runDueMonitors(env, Date.now(), ctx, budget);
   },
 } satisfies ExportedHandler<Env>;

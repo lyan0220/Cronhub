@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { generateApiToken, sha256Hex } from "../crypto";
+import { parseIdParam, parseJsonObject } from "../body";
 import type { ApiTokenRow, Env } from "../types";
 
 const tokenRoutes = new Hono<{ Bindings: Env }>();
@@ -21,7 +22,8 @@ tokenRoutes.get("/", async (c) => {
 });
 
 tokenRoutes.post("/", async (c) => {
-  const body = await c.req.json<Record<string, unknown>>().catch(() => ({}) as never);
+  const body = await parseJsonObject(c);
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
   const name = typeof body.name === "string" ? body.name.trim() : "";
   if (!name || name.length > 50) return c.json({ ok: false, error: "令牌名称必填（≤50 字）" }, 400);
   const token = generateApiToken();
@@ -42,8 +44,10 @@ tokenRoutes.post("/", async (c) => {
 });
 
 tokenRoutes.delete("/:id", async (c) => {
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const r = await c.env.DB.prepare("DELETE FROM api_tokens WHERE id=?")
-    .bind(Number(c.req.param("id")))
+    .bind(id)
     .run();
   if ((r.meta.changes ?? 0) === 0) return c.json({ ok: false, error: "令牌不存在" }, 404);
   return c.json({ ok: true, data: null });

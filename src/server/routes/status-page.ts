@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { getStatusPage, setStatusPage, type StatusPageConfig } from "../settings";
+import { parseJsonObject } from "../body";
 import type { Env } from "../types";
 
 const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -17,7 +18,8 @@ statusPageRoutes.get("/", async (c) => {
 });
 
 statusPageRoutes.put("/", async (c) => {
-  const body = await c.req.json<Record<string, unknown>>().catch(() => ({}) as never);
+  const body = await parseJsonObject(c);
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
   const enabled = body.enabled === 1 || body.enabled === true ? 1 : 0;
   const slug = typeof body.slug === "string" ? body.slug.trim() : "";
   const title = typeof body.title === "string" ? body.title.trim() : "";

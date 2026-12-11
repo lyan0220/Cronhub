@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { DEFAULT_RUN_RETENTION_DAYS, KEY_RUNS_RETENTION, getSetting, setSetting } from "../settings";
+import { parseJsonObject } from "../body";
 import type { Env } from "../types";
 
 const runRoutes = new Hono<{ Bindings: Env }>();
@@ -67,7 +68,8 @@ runRoutes.get("/retention", async (c) => {
 });
 
 runRoutes.put("/retention", async (c) => {
-  const body = await c.req.json<{ days?: unknown }>().catch(() => ({}) as never);
+  const body = (await parseJsonObject(c)) as { days?: unknown } | null;
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
   const days = body.days;
   if (!Number.isInteger(days) || (days as number) < 1 || (days as number) > 3650) {
     return c.json({ ok: false, error: "保留期必须是 1-3650 的整数（天）" }, 400);
@@ -77,9 +79,12 @@ runRoutes.put("/retention", async (c) => {
 });
 
 runRoutes.post("/cleanup", async (c) => {
-  const body = await c.req.json<{ days?: unknown; failedOnly?: unknown }>().catch(() => ({}) as never);
-  const days = Number.isInteger(body.days) && (body.days as number) > 0 ? (body.days as number) : DEFAULT_RUN_RETENTION_DAYS;
-  if (days > 3650) return c.json({ ok: false, error: "保留天数不能超过 3650" }, 400);
+  const body = (await parseJsonObject(c)) as { days?: unknown; failedOnly?: unknown } | null;
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
+  if (body.days !== undefined && (!Number.isInteger(body.days) || (body.days as number) < 1 || (body.days as number) > 3650)) {
+    return c.json({ ok: false, error: "保留期必须是 1-3650 的整数（天）" }, 400);
+  }
+  const days = body.days === undefined ? DEFAULT_RUN_RETENTION_DAYS : (body.days as number);
   const failedOnly = body.failedOnly === true;
   const cutoff = Date.now() - days * 24 * 3600 * 1000;
   const r = failedOnly

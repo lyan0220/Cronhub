@@ -1,7 +1,9 @@
 import { Hono } from "hono";
 import { normalizeExpectedCodes, probeAndRecord } from "../monitor";
 import { isValidTimezone } from "../schedule";
+import { checkPublicUrl, isDangerousHeader } from "../ssrf";
 import { assertChannelsExist } from "./jobs";
+import { parseIdParam, parseJsonObject } from "../body";
 import { DEFAULT_HEARTBEAT_RETENTION_DAYS, KEY_HEARTBEATS_RETENTION, getSetting, getStatusPage, setSetting, setStatusPage } from "../settings";
 import type { Env, MonitorRow } from "../types";
 
@@ -66,14 +68,8 @@ function validateMonitorBody(body: Record<string, unknown>): { ok: true; data: M
 
   const url = typeof body.url === "string" ? body.url.trim() : "";
   if (!url || url.length > 2048) return { ok: false, error: "URL 必填（≤2048 字符）" };
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return { ok: false, error: "URL 必须是 http/https 地址" };
-    }
-  } catch {
-    return { ok: false, error: "URL 格式无效" };
-  }
+  const urlCheck = checkPublicUrl(url);
+  if (!urlCheck.ok) return { ok: false, error: urlCheck.error };
 
   const method = body.method === "HEAD" ? "HEAD" : "GET";
 
@@ -88,10 +84,14 @@ function validateMonitorBody(body: Record<string, unknown>): { ok: true; data: M
 
   let headers_json: string | null = null;
   if (typeof body.headers_json === "string" && body.headers_json.trim()) {
+    if (body.headers_json.length > 4096) return { ok: false, error: "自定义请求头过大（≤4KB）" };
     try {
       const v = JSON.parse(body.headers_json) as unknown;
       if (typeof v !== "object" || v === null || Array.isArray(v)) throw new Error();
       if (!Object.values(v).every((x) => typeof x === "string")) throw new Error();
+      if (Object.keys(v).some(isDangerousHeader)) {
+        return { ok: false, error: "自定义请求头不能包含 Host/Content-Length/CF-* 等危险头" };
+      }
       headers_json = JSON.stringify(v);
     } catch {
       return { ok: false, error: "自定义请求头必须是「字符串值的 JSON 对象」，如 {\"X-Token\": \"abc\"}" };
@@ -233,7 +233,8 @@ monitorRoutes.get("/retention", async (c) => {
 });
 
 monitorRoutes.put("/retention", async (c) => {
-  const body = await c.req.json<{ days?: unknown }>().catch(() => ({}) as never);
+  const body = (await parseJsonObject(c)) as { days?: unknown } | null;
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
   const days = body.days;
   if (!Number.isInteger(days) || (days as number) < 1 || (days as number) > 3650) {
     return c.json({ ok: false, error: "保留期必须是 1-3650 的整数（天）" }, 400);
@@ -244,18 +245,20 @@ monitorRoutes.put("/retention", async (c) => {
 
 // 立即按保留天数清理全部监控的心跳；日常自动清理由调度器每轮执行
 monitorRoutes.post("/cleanup", async (c) => {
-  const body = await c.req.json<{ days?: unknown }>().catch(() => ({}) as never);
-  const days = Number.isInteger(body.days) && (body.days as number) > 0
-    ? (body.days as number)
-    : DEFAULT_HEARTBEAT_RETENTION_DAYS;
-  if (days > 3650) return c.json({ ok: false, error: "保留天数不能超过 3650" }, 400);
+  const body = (await parseJsonObject(c)) as { days?: unknown } | null;
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
+  if (body.days !== undefined && (!Number.isInteger(body.days) || (body.days as number) < 1 || (body.days as number) > 3650)) {
+    return c.json({ ok: false, error: "保留期必须是 1-3650 的整数（天）" }, 400);
+  }
+  const days = body.days === undefined ? DEFAULT_HEARTBEAT_RETENTION_DAYS : (body.days as number);
   const cutoff = Date.now() - days * 24 * 3600 * 1000;
   const r = await c.env.DB.prepare("DELETE FROM heartbeats WHERE created_at < ?").bind(cutoff).run();
   return c.json({ ok: true, data: { deleted: r.meta.changes ?? 0 } });
 });
 
 monitorRoutes.post("/", async (c) => {
-  const body = await c.req.json<Record<string, unknown>>().catch(() => ({}) as never);
+  const body = await parseJsonObject(c);
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
   const v = validateMonitorBody(body);
   if (!v.ok) return c.json({ ok: false, error: v.error }, 400);
   const jobErr = await assertLinkJobsExist(c.env, [v.data.on_down_job_id, v.data.on_up_job_id]);
@@ -280,10 +283,12 @@ monitorRoutes.post("/", async (c) => {
 });
 
 monitorRoutes.put("/:id", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const monitor = await c.env.DB.prepare("SELECT * FROM monitors WHERE id=?").bind(id).first<MonitorRow>();
   if (!monitor) return c.json({ ok: false, error: "监控不存在" }, 404);
-  const body = await c.req.json<Record<string, unknown>>().catch(() => ({}) as never);
+  const body = await parseJsonObject(c);
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
   const v = validateMonitorBody(body);
   if (!v.ok) return c.json({ ok: false, error: v.error }, 400);
   const jobErr = await assertLinkJobsExist(c.env, [v.data.on_down_job_id, v.data.on_up_job_id]);
@@ -311,7 +316,8 @@ monitorRoutes.put("/:id", async (c) => {
 });
 
 monitorRoutes.post("/:id/toggle", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const monitor = await c.env.DB.prepare("SELECT * FROM monitors WHERE id=?").bind(id).first<MonitorRow>();
   if (!monitor) return c.json({ ok: false, error: "监控不存在" }, 404);
   const newEnabled = monitor.enabled === 1 ? 0 : 1;
@@ -323,7 +329,8 @@ monitorRoutes.post("/:id/toggle", async (c) => {
 });
 
 monitorRoutes.post("/:id/probe", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const monitor = await c.env.DB.prepare("SELECT * FROM monitors WHERE id=?").bind(id).first<MonitorRow>();
   if (!monitor) return c.json({ ok: false, error: "监控不存在" }, 404);
   // 手动探测：记录心跳、成功可立即恢复 up（联动照常），但不累计失败、不判 down
@@ -332,7 +339,8 @@ monitorRoutes.post("/:id/probe", async (c) => {
 });
 
 monitorRoutes.get("/:id/heartbeats", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? 50) || 50));
   const before = Number(c.req.query("before") ?? 0) || 0;
   const rows = await c.env.DB.prepare(
@@ -344,7 +352,8 @@ monitorRoutes.get("/:id/heartbeats", async (c) => {
 });
 
 monitorRoutes.get("/:id/stats", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const now = Date.now();
   const row = await c.env.DB.prepare(
     `SELECT
@@ -376,7 +385,8 @@ monitorRoutes.get("/:id/stats", async (c) => {
 
 // 清空该监控的全部心跳（详情页「清空记录」，前端带二次确认）
 monitorRoutes.delete("/:id/heartbeats", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const monitor = await c.env.DB.prepare("SELECT * FROM monitors WHERE id=?").bind(id).first();
   if (!monitor) return c.json({ ok: false, error: "监控不存在" }, 404);
   const r = await c.env.DB.prepare("DELETE FROM heartbeats WHERE monitor_id=?").bind(id).run();
@@ -384,7 +394,8 @@ monitorRoutes.delete("/:id/heartbeats", async (c) => {
 });
 
 monitorRoutes.delete("/:id", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const statusPage = await getStatusPage(c.env);
   if (statusPage?.monitor_ids.includes(id)) {
     await setStatusPage(c.env, { ...statusPage, monitor_ids: statusPage.monitor_ids.filter((monitorId) => monitorId !== id) });

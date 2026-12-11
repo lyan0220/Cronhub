@@ -1,5 +1,6 @@
 import { createMiddleware } from "hono/factory";
 import { Hono } from "hono";
+import { SubrequestBudget, WAKE_FETCH_BUDGET } from "../budget";
 import { sha256Hex } from "../crypto";
 import { runDueJobs, type WaitUntilHost } from "../scheduler";
 import { runDueMonitors } from "../monitor";
@@ -47,9 +48,10 @@ triggerRoutes.post("/", async (c) => {
   try {
     ctx = c.executionCtx;
   } catch { /* 测试环境无 ExecutionContext */ }
+  const budget = new SubrequestBudget(WAKE_FETCH_BUDGET);
   const [jobs, monitors] = await Promise.all([
-    runDueJobs(c.env, now, ctx),
-    runDueMonitors(c.env, now, ctx),
+    runDueJobs(c.env, now, ctx, budget),
+    runDueMonitors(c.env, now, ctx, budget),
   ]);
   return c.json({
     ok: true,

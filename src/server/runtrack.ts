@@ -2,6 +2,7 @@
 // workflow 是否真的跑完、成败与否由本模块轮询 GitHub Runs API 回填到 runs 表的
 // gh_* 列。与调度器同样遵循「尽力而为」：任何 GitHub/D1 异常只影响本轮追踪，
 // 绝不外抛、绝不影响触发循环本身。
+import type { SubrequestBudget } from "./budget";
 import { decryptText } from "./crypto";
 import { getWorkflowRun, listWorkflowRuns, type WorkflowRunSummary } from "./github";
 import { notifyWorkflowFailed, sendNotify, type ChannelRow, type NotifyPayload } from "./notify";
@@ -16,7 +17,7 @@ export const TRACK_WINDOW_MS = 24 * 3600 * 1000;
 const CREATED_BEFORE_MS = 2 * 60 * 1000;
 
 /** 单轮追踪的 runs 上限：与调度器单轮 50 任务同量级，防极端积压拖长 scheduled。 */
-const TRACK_LIMIT = 100;
+const TRACK_LIMIT = 20;
 
 /** GitHub 列表分页大小：窗口内匹配足够；长跑 run 掉出分页时走 getWorkflowRun 兜底 */
 const LIST_PER_PAGE = 20;
@@ -54,7 +55,7 @@ export async function pollGhRuns(
   env: Env,
   now: number = Date.now(),
   fetchFn: typeof fetch = fetch,
-  opts?: { waitUntil?: (p: Promise<unknown>) => void },
+  opts?: { waitUntil?: (p: Promise<unknown>) => void; budget?: SubrequestBudget },
 ): Promise<RunTrackResult> {
   const cutoff = now - TRACK_WINDOW_MS;
 
@@ -90,10 +91,14 @@ export async function pollGhRuns(
 
   // 账号与渠道整轮读一次；PAT 解密失败（TOKEN_ENC_KEY 变更）跳过该账号本轮。
   const accounts = new Map<number, { token: string; login: string | null }>();
+  const deletedAccountIds = new Set<number>();
   for (const accountId of new Set(rows.map((r) => r.account_id))) {
     try {
       const account = await env.DB.prepare("SELECT * FROM accounts WHERE id=?").bind(accountId).first<AccountRow>();
-      if (!account) continue;
+      if (!account) {
+        deletedAccountIds.add(accountId);
+        continue;
+      }
       accounts.set(accountId, { token: await decryptText(account.token_encrypted, env.TOKEN_ENC_KEY), login: account.github_login });
     } catch { /* 解密失败/账号缺失：该账号本轮跳过，行保持原态下轮再试 */ }
   }
@@ -129,6 +134,12 @@ export async function pollGhRuns(
   // 逐行处理；行内异常消化，不影响其余行。
   for (const row of rows) {
     try {
+      if (deletedAccountIds.has(row.account_id ?? 0)) {
+        await env.DB.prepare("UPDATE runs SET gh_state='unknown' WHERE id=? AND gh_state IN ('waiting','running')")
+          .bind(row.run_id)
+          .run();
+        continue;
+      }
       const account = accounts.get(row.account_id ?? 0);
       if (!account) continue;
 
@@ -136,7 +147,7 @@ export async function pollGhRuns(
 
       if (row.gh_run_id) {
         // 已绑定：直接按 id 刷新（列表分页可能已覆盖不到长跑 run）。
-        const res = await getWorkflowRun(account.token, row.repo, row.gh_run_id, fetchFn);
+        const res = await getWorkflowRun(account.token, row.repo, row.gh_run_id, fetchFn, 15_000, { budget: opts?.budget });
         if (res.ok) current = res.run;
       } else {
         // 未绑定：在窗口内匹配。同 repo 共享列表结果。
@@ -148,8 +159,8 @@ export async function pollGhRuns(
           const res = await listWorkflowRuns(account.token, {
             repo: row.repo,
             workflowId: row.trigger_type === "workflow_dispatch" ? row.workflow_id : null,
-            event: row.trigger_type === "repository_dispatch" ? "repository_dispatch" : null,
-          }, fetchFn);
+            event: row.trigger_type === "repository_dispatch" ? "repository_dispatch" : "workflow_dispatch",
+          }, fetchFn, 15_000, { budget: opts?.budget });
           list = res.ok ? res.runs : null;
           repoListCache.set(cacheKey, list);
           if (!res.ok) continue; // GitHub 侧异常：本轮跳过，下轮重试
@@ -166,11 +177,18 @@ export async function pollGhRuns(
 
       if (isCompleted(current)) {
         const failed = current.conclusion !== "success";
-        await env.DB.prepare(
-          `UPDATE runs SET gh_state='done', gh_run_id=?, gh_conclusion=?, gh_run_url=?, gh_completed_at=? WHERE id=?`,
-        )
-          .bind(current.run_id, current.conclusion, current.html_url, current.updated_at, row.run_id)
-          .run();
+        const update = row.gh_run_id
+          ? await env.DB.prepare(
+              `UPDATE runs SET gh_state='done', gh_run_id=?, gh_conclusion=?, gh_run_url=?, gh_completed_at=? WHERE id=? AND gh_state IN ('waiting','running') AND gh_run_id=?`,
+            )
+              .bind(current.run_id, current.conclusion, current.html_url, current.updated_at, row.run_id, current.run_id)
+              .run()
+          : await env.DB.prepare(
+              `UPDATE runs SET gh_state='done', gh_run_id=?, gh_conclusion=?, gh_run_url=?, gh_completed_at=? WHERE id=? AND gh_state IN ('waiting','running') AND gh_run_id IS NULL`,
+            )
+              .bind(current.run_id, current.conclusion, current.html_url, current.updated_at, row.run_id)
+              .run();
+        if ((update.meta.changes ?? 0) !== 1) continue;
         result.updated++;
         if (failed) {
           const targets = jobNotifyTargets(row, channels);
@@ -188,11 +206,11 @@ export async function pollGhRuns(
       } else {
         // 仍在排队/执行：绑定 id、推进到 running。
         if (!row.gh_run_id) {
-          await env.DB.prepare(`UPDATE runs SET gh_state='running', gh_run_id=?, gh_run_url=? WHERE id=?`)
+          await env.DB.prepare(`UPDATE runs SET gh_state='running', gh_run_id=?, gh_run_url=? WHERE id=? AND gh_run_id IS NULL AND gh_state IN ('waiting','running')`)
             .bind(current.run_id, current.html_url, row.run_id)
             .run();
         } else if (row.gh_state !== "running") {
-          await env.DB.prepare(`UPDATE runs SET gh_state='running' WHERE id=?`).bind(row.run_id).run();
+          await env.DB.prepare(`UPDATE runs SET gh_state='running' WHERE id=? AND gh_state='waiting'`).bind(row.run_id).run();
         }
       }
     } catch { /* 单行失败不影响其余行 */ }
@@ -202,7 +220,7 @@ export async function pollGhRuns(
   if (notifications.length > 0 && channels.length > 0) {
     const sends: Promise<boolean>[] = [];
     for (const n of notifications) {
-      for (const ch of n.channels) sends.push(sendNotify(ch, n.payload, fetchFn));
+      for (const ch of n.channels) sends.push(sendNotify(ch, n.payload, fetchFn, 8_000, opts?.budget));
     }
     const all = Promise.allSettled(sends);
     if (opts?.waitUntil) opts.waitUntil(all);
@@ -245,7 +263,10 @@ async function matchRun(
   const candidates = list
     .filter((r) => r.created_at >= windowStart && r.created_at <= now)
     .filter((r) => !taken.has(r.run_id))
-    .filter((r) => (row.trigger_type === "workflow_dispatch" ? row.ref : null) == null || r.head_branch === row.ref);
+    .filter((r) => {
+      const expectedRef = row.trigger_type === "workflow_dispatch" ? (row.ref || "main") : null;
+      return expectedRef === null || r.head_branch === expectedRef;
+    });
   if (candidates.length === 0) return null;
   // created_at 最接近 triggered_at 者
   let best = candidates[0];

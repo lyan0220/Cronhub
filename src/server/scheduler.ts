@@ -1,3 +1,4 @@
+import type { SubrequestBudget } from "./budget";
 import { computeNextRun, validateSchedule } from "./schedule";
 import { decryptText } from "./crypto";
 import { triggerGithub } from "./github";
@@ -9,7 +10,7 @@ import type { AccountRow, Env, JobRow } from "./types";
 /** 运行记录来源：schedule=定时调度 / manual=手动触发 / monitor=监控联动 */
 export type TriggerSource = "schedule" | "manual" | "monitor";
 
-export type TriggerOutcome = { ok: boolean; httpStatus: number; error?: string };
+export type TriggerOutcome = { ok: boolean; httpStatus: number; error?: string; budgetExhausted?: boolean };
 
 /** 单轮调度的派发并发度：见 runDueJobs 内注释 */
 const SCHEDULE_CONCURRENCY = 8;
@@ -28,7 +29,13 @@ async function recordRun(env: Env, jobId: number, source: TriggerSource, status:
     .run();
 }
 
-export async function dispatchJob(env: Env, job: JobRow, account: AccountRow, source: TriggerSource): Promise<TriggerOutcome> {
+export async function dispatchJob(
+  env: Env,
+  job: JobRow,
+  account: AccountRow,
+  source: TriggerSource,
+  opts?: { budget?: SubrequestBudget; reserved?: boolean },
+): Promise<TriggerOutcome> {
   let token: string;
   try {
     token = await decryptText(account.token_encrypted, env.TOKEN_ENC_KEY);
@@ -44,7 +51,10 @@ export async function dispatchJob(env: Env, job: JobRow, account: AccountRow, so
     eventType: job.event_type,
     ref: job.ref,
     inputsJson: job.inputs_json,
-  });
+  }, fetch, 15_000, 1_000, opts);
+  if (!result.ok && result.budgetExhausted) {
+    return { ok: false, httpStatus: 0, error: result.error, budgetExhausted: true };
+  }
   await recordRun(env, job.id, source, result.ok ? "success" : "failed", result.httpStatus, result.ok ? null : result.error);
   if (!result.ok && result.httpStatus === 401) {
     await env.DB.prepare("UPDATE accounts SET status='invalid', updated_at=? WHERE id=?")
@@ -54,7 +64,12 @@ export async function dispatchJob(env: Env, job: JobRow, account: AccountRow, so
   return { ok: result.ok, httpStatus: result.httpStatus, error: result.ok ? undefined : result.error };
 }
 
-export async function triggerJobOnce(env: Env, jobId: number, source: TriggerSource): Promise<TriggerOutcome | { notFound: true }> {
+export async function triggerJobOnce(
+  env: Env,
+  jobId: number,
+  source: TriggerSource,
+  budget?: SubrequestBudget,
+): Promise<TriggerOutcome | { notFound: true }> {
   const job = await env.DB.prepare("SELECT * FROM jobs WHERE id=?").bind(jobId).first<JobRow>();
   if (!job) return { notFound: true };
   const account = await env.DB.prepare("SELECT * FROM accounts WHERE id=?").bind(job.account_id).first<AccountRow>();
@@ -62,7 +77,7 @@ export async function triggerJobOnce(env: Env, jobId: number, source: TriggerSou
     await recordRun(env, job.id, source, "failed", 0, "账号不存在");
     return { ok: false, httpStatus: 0, error: "账号不存在" };
   }
-  return dispatchJob(env, job, account, source);
+  return dispatchJob(env, job, account, source, { budget });
 }
 
 /** 任务级渠道选择：notify=0 关闭；channel_ids 为 JSON 数组多选；NULL/空/损坏 = 全部渠道 */
@@ -79,7 +94,12 @@ function jobNotifyTargets(job: JobRow, channels: ChannelRow[]): ChannelRow[] {
   }
 }
 
-export async function runDueJobs(env: Env, now: number = Date.now(), ctx?: WaitUntilHost): Promise<{ triggered: number; failed: number }> {
+export async function runDueJobs(
+  env: Env,
+  now: number = Date.now(),
+  ctx?: WaitUntilHost,
+  budget?: SubrequestBudget,
+): Promise<{ triggered: number; failed: number }> {
   // 心跳：写在本轮扫描之前——即使中途被杀也已落库，仪表盘据此展示调度器
   // 是否存活。写失败不影响本轮调度，下轮再写。
   try {
@@ -98,7 +118,7 @@ export async function runDueJobs(env: Env, now: number = Date.now(), ctx?: WaitU
   const invalidNotified = new Set<number>();
 
   const due = await env.DB.prepare(
-    "SELECT * FROM jobs WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at ASC LIMIT 50",
+    "SELECT * FROM jobs WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at ASC LIMIT 30",
   )
     .bind(now)
     .all<JobRow>();
@@ -120,6 +140,7 @@ export async function runDueJobs(env: Env, now: number = Date.now(), ctx?: WaitU
       // 一轮逐个补发积压的每一次（补偿式连发）。
       let newNext = computeNextRun(v.rule, job.next_run_at, Math.random, job.timezone ?? undefined);
       if (newNext <= now) newNext = computeNextRun(v.rule, now, Math.random, job.timezone ?? undefined);
+      if (budget && !budget.tryAcquire()) return;
       const claim = await env.DB.prepare(
         "UPDATE jobs SET next_run_at=?, updated_at=? WHERE id=? AND next_run_at=? AND enabled=1",
       )
@@ -133,7 +154,7 @@ export async function runDueJobs(env: Env, now: number = Date.now(), ctx?: WaitU
         failed++;
         return;
       }
-      const result = await dispatchJob(env, job, account, "schedule");
+      const result = await dispatchJob(env, job, account, "schedule", { budget, reserved: !!budget });
       if (result.ok) {
         triggered++;
         // 成功即清零连续失败计数（非零才写，避免每轮多余写入）
@@ -144,8 +165,9 @@ export async function runDueJobs(env: Env, now: number = Date.now(), ctx?: WaitU
         failed++;
         // 连续失败计数与自动停用只看定时调度：手动触发意味着管理员在场，失败
         // 当场可见（toast + 运行记录），不计入无人值守的保护机制。
-        const streak = (job.fail_streak ?? 0) + 1;
-        await env.DB.prepare("UPDATE jobs SET fail_streak=? WHERE id=?").bind(streak, job.id).run();
+        await env.DB.prepare("UPDATE jobs SET fail_streak=fail_streak+1 WHERE id=? AND enabled=1").bind(job.id).run();
+        const cur = await env.DB.prepare("SELECT fail_streak FROM jobs WHERE id=?").bind(job.id).first<{ fail_streak: number }>();
+        const streak = cur?.fail_streak ?? ((job.fail_streak ?? 0) + 1);
         let paused = false;
         if (threshold > 0 && streak >= threshold) {
           const pause = await env.DB.prepare(
@@ -218,12 +240,15 @@ export async function runDueJobs(env: Env, now: number = Date.now(), ctx?: WaitU
     if (notifications.length > 0 && channels.length > 0) {
       const sends: Promise<boolean>[] = [];
       for (const n of notifications) {
-        for (const ch of n.channels) sends.push(sendNotify(ch, n.payload));
+        for (const ch of n.channels) sends.push(sendNotify(ch, n.payload, fetch, 8_000, budget));
       }
       await Promise.allSettled(sends);
     }
     try {
-      await pollGhRuns(env, now, fetch, ctx ? { waitUntil: ctx.waitUntil.bind(ctx) } : undefined);
+      await pollGhRuns(env, now, fetch, {
+        waitUntil: ctx ? ctx.waitUntil.bind(ctx) : undefined,
+        budget,
+      });
     } catch { /* 追踪失败不影响调度 */ }
   })();
   if (ctx) ctx.waitUntil(tail);

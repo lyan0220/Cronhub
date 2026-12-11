@@ -1,6 +1,7 @@
 // HTTP 心跳监控：周期性探测外部地址（默认浏览器 UA + 可自定义请求头，模拟真实
 // 访问），状态变化推送通知并可联动触发任务（离线自动恢复场景）。探测是尽力而为：
 // 单个监控的任何异常只影响自己，绝不拖垮其余监控与调度循环。
+import { BudgetExhaustedError, type SubrequestBudget } from "./budget";
 import { notifyLinkJobFailed, notifyMonitorDown, notifyMonitorUp, getChannels, sendNotify, type ChannelRow, type NotifyPayload } from "./notify";
 import { triggerJobOnce, type WaitUntilHost } from "./scheduler";
 import {
@@ -8,12 +9,13 @@ import {
   KEY_HEARTBEATS_RETENTION,
   getSetting,
 } from "./settings";
+import { checkPublicUrl, isDangerousHeader } from "./ssrf";
 import type { Env, MonitorRow } from "./types";
 
 /** 单轮探测并发度：单探测最坏 30s 超时，并发 5 压住 cron 触发的墙钟窗口。 */
 const PROBE_CONCURRENCY = 5;
 /** 每轮探测上限：探测与任务派发/GitHub 追踪/通知共享免费版单次调用 50 subrequest 预算。 */
-const PROBES_PER_WAKE = 20;
+const PROBES_PER_WAKE = 10;
 /** 关键词检查最多读取的响应体字节数：只需"包含"判定，读完超大响应纯属浪费。 */
 const KEYWORD_MAX_BYTES = 1024 * 1024;
 
@@ -127,15 +129,30 @@ function pauseEndsAt(m: Pick<MonitorRow, "pause_end" | "timezone">, now: number)
   return now + Math.max(ahead, 1) * 60_000;
 }
 
-export async function probeMonitor(monitor: MonitorRow, fetchFn: typeof fetch = fetch): Promise<ProbeResult> {
+export async function probeMonitor(
+  monitor: MonitorRow,
+  fetchFn: typeof fetch = fetch,
+  budget?: SubrequestBudget,
+  reserved = false,
+): Promise<ProbeResult> {
   const started = performance.now();
-  const headers: Record<string, string> = { ...DEFAULT_HEADERS };
+  const urlCheck = checkPublicUrl(monitor.url);
+  if (!urlCheck.ok) {
+    return {
+      status: "down",
+      http_status: null,
+      latency_ms: 0,
+      error: `URL 不安全：${urlCheck.error}`,
+    };
+  }
+  if (budget && !reserved && !budget.tryAcquire()) throw new BudgetExhaustedError();
+  let headers: Record<string, string> = { ...DEFAULT_HEADERS };
   if (monitor.headers_json) {
     try {
       const parsed = JSON.parse(monitor.headers_json) as unknown;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === "string") headers[k] = v;
+          if (typeof v === "string" && !isDangerousHeader(k)) headers[k] = v;
         }
       }
     } catch { /* headers_json 损坏按默认头兜底，创建时已校验过 */ }
@@ -143,12 +160,32 @@ export async function probeMonitor(monitor: MonitorRow, fetchFn: typeof fetch = 
 
   let res: Response;
   try {
-    res = await fetchFn(monitor.url, {
-      method: monitor.method,
-      headers,
-      redirect: "follow",
-      signal: AbortSignal.timeout(monitor.timeout_ms),
+    let target = urlCheck.url.href;
+    res = await fetchFn(target, {
+      method: monitor.method, headers, redirect: "manual", signal: AbortSignal.timeout(monitor.timeout_ms),
     });
+    for (let hop = 0; hop < 3 && res.status >= 300 && res.status < 400; hop++) {
+      const location = res.headers.get("location");
+      if (!location) break;
+      const next = new URL(location, target);
+      const nextCheck = checkPublicUrl(next.href);
+      if (!nextCheck.ok) {
+        await drainBody(res);
+        return {
+          status: "down",
+          http_status: res.status,
+          latency_ms: Math.round(performance.now() - started),
+          error: `重定向目标不安全：${nextCheck.error}`,
+        };
+      }
+      if (budget && !budget.tryAcquire()) break;
+      await drainBody(res);
+      if (next.origin !== new URL(target).origin) headers = { ...DEFAULT_HEADERS };
+      target = nextCheck.url.href;
+      res = await fetchFn(target, {
+        method: monitor.method, headers, redirect: "manual", signal: AbortSignal.timeout(monitor.timeout_ms),
+      });
+    }
   } catch (e) {
     const err = e as Error;
     // Workers 上超时抛 TimeoutError；部分运行时以 AbortError 表现，一并识别
@@ -216,8 +253,10 @@ export async function probeAndRecord(
   now: number,
   source: "schedule" | "manual",
   fetchFn: typeof fetch = fetch,
+  budget?: SubrequestBudget,
+  reserved = false,
 ): Promise<ProbeOutcome> {
-  const result = await probeMonitor(monitor, fetchFn);
+  const result = await probeMonitor(monitor, fetchFn, budget, reserved);
   await env.DB.prepare(
     "INSERT INTO heartbeats (monitor_id, created_at, status, http_status, latency_ms, error_message) VALUES (?,?,?,?,?,?)",
   )
@@ -240,11 +279,19 @@ export async function probeAndRecord(
       status = "down";
     }
   }
-  await env.DB.prepare(
-    "UPDATE monitors SET status=?, fail_streak=?, last_latency_ms=?, last_run_at=?, updated_at=? WHERE id=?",
+  const update = await env.DB.prepare(
+    "UPDATE monitors SET status=?, fail_streak=?, last_latency_ms=?, last_run_at=?, updated_at=? WHERE id=? AND status=? AND fail_streak=?",
   )
-    .bind(status, failStreak, result.latency_ms, now, now, monitor.id)
+    .bind(status, failStreak, result.latency_ms, now, now, monitor.id, prevStatus, monitor.fail_streak ?? 0)
     .run();
+  if ((update.meta.changes ?? 0) !== 1) {
+    downTransition = false;
+    upTransition = false;
+    const current = await env.DB.prepare("SELECT fail_streak FROM monitors WHERE id=?")
+      .bind(monitor.id)
+      .first<{ fail_streak: number }>();
+    if (current) failStreak = current.fail_streak;
+  }
 
   // 状态转换时的任务联动：down 触发恢复脚本 / up 触发善后脚本。联动任务往往就是
   // 停用定时调度、只留给联动用的，因此不受任务 enabled 状态限制。
@@ -262,7 +309,7 @@ export async function probeAndRecord(
     if (!job) {
       linkError = "联动任务不存在（可能已被删除）";
     } else {
-      const r = await triggerJobOnce(env, linkJobId, "monitor");
+      const r = await triggerJobOnce(env, linkJobId, "monitor", budget);
       if ("notFound" in r) linkError = "联动任务不存在";
       else if (!r.ok) linkError = r.error ?? "触发失败";
       else linkJobName = job.name;
@@ -289,6 +336,7 @@ export async function runDueMonitors(
   env: Env,
   now: number = Date.now(),
   ctx?: WaitUntilHost,
+  budget?: SubrequestBudget,
 ): Promise<{ probed: number; down: number }> {
   const due = await env.DB.prepare(
     "SELECT * FROM monitors WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at ASC LIMIT ?",
@@ -318,6 +366,7 @@ export async function runDueMonitors(
         }
         return;
       }
+      if (budget && !budget.tryAcquire()) return;
       // 乐观锁认领：先推进 next_run_at 再探测，多 isolate 并发时只有一个实例执行
       const claim = await env.DB.prepare(
         "UPDATE monitors SET next_run_at=?, updated_at=? WHERE id=? AND next_run_at=? AND enabled=1",
@@ -326,7 +375,7 @@ export async function runDueMonitors(
         .run();
       if ((claim.meta.changes ?? 0) !== 1) return;
 
-      const outcome = await probeAndRecord(env, monitor, now, "schedule", fetch);
+      const outcome = await probeAndRecord(env, monitor, now, "schedule", fetch, budget, !!budget);
       probed++;
       if (outcome.result.status === "down") down++;
       const mChannels = monitorNotifyTargets(monitor, channels);
@@ -364,6 +413,7 @@ export async function runDueMonitors(
         });
       }
     } catch (e) {
+      if (e instanceof BudgetExhaustedError) return;
       down++;
       // 落库/联动阶段抛错时本轮结果丢失，写一条降级心跳保底可查；
       // next_run_at 已在认领时推进，不会热循环。
@@ -396,7 +446,7 @@ export async function runDueMonitors(
     if (notifications.length > 0 && channels.length > 0) {
       const sends: Promise<boolean>[] = [];
       for (const n of notifications) {
-        for (const ch of n.channels) sends.push(sendNotify(ch, n.payload));
+        for (const ch of n.channels) sends.push(sendNotify(ch, n.payload, fetch, 8_000, budget));
       }
       await Promise.allSettled(sends);
     }

@@ -1,3 +1,5 @@
+import type { SubrequestBudget } from "./budget";
+
 export type TriggerConfig = {
   repo: string;
   triggerType: "workflow_dispatch" | "repository_dispatch";
@@ -7,7 +9,9 @@ export type TriggerConfig = {
   inputsJson?: string | null;
 };
 
-export type TriggerResult = { ok: true; httpStatus: number } | { ok: false; httpStatus: number; error: string };
+export type TriggerResult =
+  | { ok: true; httpStatus: number }
+  | { ok: false; httpStatus: number; error: string; budgetExhausted?: boolean };
 
 function parsePayloadJson(json?: string | null): Record<string, unknown> {
   if (!json || !json.trim()) return {};
@@ -28,29 +32,54 @@ const HEADERS = (token: string): Record<string, string> => ({
   "User-Agent": "cronjob-scheduler",
 });
 
+function encodePath(parts: string[], label: string): string {
+  if (parts.some((part) => !part || part === "." || part === ".." || /[?#\\]/.test(part))) {
+    throw new Error(`${label}路径非法`);
+  }
+  return parts.map(encodeURIComponent).join("/");
+}
+
+export function encodeRepo(repo: string): string {
+  const parts = repo.split("/");
+  if (parts.length !== 2) throw new Error("仓库格式应为 owner/repo");
+  return encodePath(parts, "仓库");
+}
+
+export function encodeWorkflowId(workflowId: string): string {
+  return encodePath(workflowId.split("/"), "workflow");
+}
+
 export async function triggerGithub(
   token: string,
   cfg: TriggerConfig,
   fetchFn: typeof fetch = fetch,
   timeoutMs = 15_000,
   retryDelayMs = 1_000,
+  opts?: { budget?: SubrequestBudget; reserved?: boolean },
 ): Promise<TriggerResult> {
   let url: string;
   let body: Record<string, unknown>;
   try {
     if (cfg.triggerType === "workflow_dispatch") {
       if (!cfg.workflowId) return { ok: false, httpStatus: 0, error: "缺少 workflow 文件名" };
-      url = `https://api.github.com/repos/${cfg.repo}/actions/workflows/${cfg.workflowId}/dispatches`;
+      url = `https://api.github.com/repos/${encodeRepo(cfg.repo)}/actions/workflows/${encodeWorkflowId(cfg.workflowId)}/dispatches`;
       body = { ref: cfg.ref || "main", inputs: parsePayloadJson(cfg.inputsJson) };
     } else {
-      url = `https://api.github.com/repos/${cfg.repo}/dispatches`;
+      url = `https://api.github.com/repos/${encodeRepo(cfg.repo)}/dispatches`;
       body = { event_type: cfg.eventType || "cron", client_payload: parsePayloadJson(cfg.inputsJson) };
     }
   } catch (e) {
     return { ok: false, httpStatus: 0, error: (e as Error).message };
   }
 
+  let reserved = opts?.reserved ?? false;
   const once = async (): Promise<TriggerResult> => {
+    if (opts?.budget) {
+      if (reserved) reserved = false;
+      else if (!opts.budget.tryAcquire()) {
+        return { ok: false, httpStatus: 0, error: "子请求预算耗尽，本轮跳过", budgetExhausted: true };
+      }
+    }
     try {
       const res = await fetchFn(url, {
         method: "POST",
@@ -74,9 +103,10 @@ export async function triggerGithub(
   // GitHub 但响应丢失」时重试会重复触发一次——对定时任务通常无害（最坏多跑
   // 一轮），换来的是一次抖动不至于丢掉整个调度周期。4xx 是明确失败不重试；
   // 403 的限速窗口远大于重试间隔，重试同样没有意义，一并排除。
-  if (!result.ok && (result.httpStatus === 0 || result.httpStatus === 429 || result.httpStatus >= 500)) {
+  if (!result.ok && !result.budgetExhausted && (result.httpStatus === 0 || result.httpStatus === 429 || result.httpStatus >= 500)) {
     await new Promise((r) => setTimeout(r, retryDelayMs));
-    result = await once();
+    const retry = await once();
+    if (retry.ok || !retry.budgetExhausted) result = retry;
   }
   return result;
 }
@@ -119,12 +149,19 @@ export async function listWorkflowRuns(
   cfg: { repo: string; workflowId?: string | null; event?: string | null },
   fetchFn: typeof fetch = fetch,
   timeoutMs = 15_000,
+  opts?: { budget?: SubrequestBudget },
 ): Promise<ListRunsResult> {
   const params = new URLSearchParams({ per_page: "20" });
   if (cfg.event) params.set("event", cfg.event);
-  const base = cfg.workflowId
-    ? `https://api.github.com/repos/${cfg.repo}/actions/workflows/${cfg.workflowId}/runs`
-    : `https://api.github.com/repos/${cfg.repo}/actions/runs`;
+  let base: string;
+  try {
+    base = cfg.workflowId
+      ? `https://api.github.com/repos/${encodeRepo(cfg.repo)}/actions/workflows/${encodeWorkflowId(cfg.workflowId)}/runs`
+      : `https://api.github.com/repos/${encodeRepo(cfg.repo)}/actions/runs`;
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
+  }
+  if (opts?.budget && !opts.budget.tryAcquire()) return { ok: false, error: "子请求预算耗尽" };
   try {
     const res = await fetchFn(`${base}?${params}`, {
       headers: HEADERS(token),
@@ -170,9 +207,11 @@ export async function getWorkflowRun(
   runId: number,
   fetchFn: typeof fetch = fetch,
   timeoutMs = 15_000,
+  opts?: { budget?: SubrequestBudget },
 ): Promise<{ ok: true; run: WorkflowRunSummary } | { ok: false; error: string }> {
+  if (opts?.budget && !opts.budget.tryAcquire()) return { ok: false, error: "子请求预算耗尽" };
   try {
-    const res = await fetchFn(`https://api.github.com/repos/${repo}/actions/runs/${runId}`, {
+    const res = await fetchFn(`https://api.github.com/repos/${encodeRepo(repo)}/actions/runs/${encodeURIComponent(String(runId))}`, {
       headers: HEADERS(token),
       signal: AbortSignal.timeout(timeoutMs),
     });

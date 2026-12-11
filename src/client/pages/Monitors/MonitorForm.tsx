@@ -174,7 +174,7 @@ export default function MonitorForm({
                 onChange={e => set({ name: e.target.value })} />
             )}
           </Field>
-          <Field label="探测地址" hint="默认携带浏览器 User-Agent 发起请求，模拟真实访问" error={err("url")}>
+          <Field label="探测地址" hint="支持 HTTP(S) 公网域名或 IP；拒绝私有/保留地址和 URL 凭据，重定向会逐跳校验" error={err("url")}>
             {({ id, describedBy }) => (
               <Input id={id} aria-describedby={describedBy} invalid={!!err("url")}
                 value={form.url} placeholder="https://example.com/health" className="font-mono text-xs"
@@ -190,7 +190,7 @@ export default function MonitorForm({
             />
             <p className="mt-1.5 text-xs text-fg-muted">HEAD 不读取响应体，更省流量；需要关键词检查时请用 GET。</p>
           </div>
-          <Field label="期望状态码" hint="默认 200-299（任意 2xx）；支持多个或区间，如 200,204、301-302。反代 401/302 的内网服务可填具体码"
+          <Field label="期望状态码" hint="默认 200-299（任意 2xx）；支持多个或区间，如 200,204。受保护服务可填具体状态码，如 401"
             error={err("expected_status")}>
             {({ id, describedBy }) => (
               <Input id={id} aria-describedby={describedBy} invalid={!!err("expected_status")}

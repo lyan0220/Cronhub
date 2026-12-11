@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { computeNextRun, isValidTimezone, validateSchedule, type ScheduleRule } from "../schedule";
 import { triggerJobOnce } from "../scheduler";
+import { parseIdParam, parseJsonObject } from "../body";
 import type { Env, JobRow } from "../types";
 
 const jobRoutes = new Hono<{ Bindings: Env }>();
@@ -10,6 +11,14 @@ const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 // （feature/x、release/v1.0、refs/heads/main、40 位 SHA）的公共字符集：\w . / -。
 // 旧版用 [\w.-]+ 把斜杠挡在了外面，feature/x 这类最常见的分支名直接 400。
 const SLUG_RE = /^(?!-)[\w.\-/]+(?<![\/.])$/;
+
+function hasDotSegment(value: string): boolean {
+  return value.split("/").some((part) => part === "." || part === "..");
+}
+
+function isValidRepo(repo: string): boolean {
+  return REPO_RE.test(repo) && !hasDotSegment(repo);
+}
 
 /** git check-ref-format 的关键规则子集：不以 - 或 . 开头、不含 ..、不以 .lock 结尾。 */
 function isValidRef(ref: string): boolean {
@@ -47,7 +56,7 @@ function validateJobBody(body: Record<string, unknown>): { ok: true; data: JobIn
   const account_id = Number(body.account_id);
   if (!Number.isInteger(account_id) || account_id < 1) return { ok: false, error: "请选择账号" };
   const repo = typeof body.repo === "string" ? body.repo.trim() : "";
-  if (!REPO_RE.test(repo)) return { ok: false, error: "仓库格式应为 owner/repo" };
+  if (!isValidRepo(repo)) return { ok: false, error: "仓库格式应为 owner/repo" };
   const trigger_type = body.trigger_type;
   if (trigger_type !== "workflow_dispatch" && trigger_type !== "repository_dispatch")
     return { ok: false, error: "触发类型必须是 workflow_dispatch / repository_dispatch" };
@@ -57,7 +66,8 @@ function validateJobBody(body: Record<string, unknown>): { ok: true; data: JobIn
   let ref: string | null = null;
   if (trigger_type === "workflow_dispatch") {
     workflow_id = typeof body.workflow_id === "string" ? body.workflow_id.trim() : "";
-    if (!SLUG_RE.test(workflow_id)) return { ok: false, error: "请填写 workflow 文件名（如 run.yml）或 workflow ID" };
+    if (!SLUG_RE.test(workflow_id) || hasDotSegment(workflow_id) || workflow_id.includes(".."))
+      return { ok: false, error: "请填写 workflow 文件名（如 run.yml）或 workflow ID" };
     ref = typeof body.ref === "string" && body.ref.trim() ? body.ref.trim() : "main";
     if (!isValidRef(ref)) return { ok: false, error: "分支 / 标签名非法（如 main、feature/x、v1.0）" };
   } else {
@@ -104,7 +114,8 @@ jobRoutes.get("/", async (c) => {
 });
 
 jobRoutes.post("/", async (c) => {
-  const body = await c.req.json<Record<string, unknown>>().catch(() => ({}) as never);
+  const body = await parseJsonObject(c);
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
   const v = validateJobBody(body);
   if (!v.ok) return c.json({ ok: false, error: v.error }, 400);
   const acc = await c.env.DB.prepare("SELECT id FROM accounts WHERE id=?").bind(v.data.account_id).first();
@@ -125,10 +136,12 @@ jobRoutes.post("/", async (c) => {
 });
 
 jobRoutes.put("/:id", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=?").bind(id).first<JobRow>();
   if (!job) return c.json({ ok: false, error: "任务不存在" }, 404);
-  const body = await c.req.json<Record<string, unknown>>().catch(() => ({}) as never);
+  const body = await parseJsonObject(c);
+  if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
   const v = validateJobBody(body);
   if (!v.ok) return c.json({ ok: false, error: v.error }, 400);
   const acc = await c.env.DB.prepare("SELECT id FROM accounts WHERE id=?").bind(v.data.account_id).first();
@@ -149,7 +162,8 @@ jobRoutes.put("/:id", async (c) => {
 });
 
 jobRoutes.post("/:id/toggle", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const job = await c.env.DB.prepare("SELECT * FROM jobs WHERE id=?").bind(id).first<JobRow>();
   if (!job) return c.json({ ok: false, error: "任务不存在" }, 404);
   const newEnabled = job.enabled === 1 ? 0 : 1;
@@ -171,14 +185,17 @@ jobRoutes.post("/:id/toggle", async (c) => {
 });
 
 jobRoutes.post("/:id/trigger", async (c) => {
-  const result = await triggerJobOnce(c.env, Number(c.req.param("id")), "manual");
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
+  const result = await triggerJobOnce(c.env, id, "manual");
   if ("notFound" in result) return c.json({ ok: false, error: "任务不存在" }, 404);
   if (!result.ok) return c.json({ ok: false, error: result.error ?? "触发失败" }, 502);
   return c.json({ ok: true, data: null });
 });
 
 jobRoutes.delete("/:id", async (c) => {
-  const id = Number(c.req.param("id"));
+  const id = parseIdParam(c);
+  if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   // batch 是原子事务：原先两条顺序执行，中间失败会留下「runs 删了、job 还在」的半删状态。
   // 联动引用一并置空：删除被监控联动的任务后，monitors 不留悬挂 id。
   await c.env.DB.batch([
