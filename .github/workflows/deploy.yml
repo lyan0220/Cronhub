@@ -7,6 +7,11 @@ on:
       - "**.md"   # 纯文档变更不触发部署
   workflow_dispatch:
 
+# 同一时间只跑一个部署，避免并发推送互相覆盖
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
 env:
   CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
   CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -28,8 +33,24 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # 部署门禁：测试或类型检查不过就不上线（vite build 本身不做类型检查）
+      - name: Test
+        run: npm test
+
+      - name: Typecheck
+        run: npm run typecheck
+
       - name: Build
         run: npm run build
+
+      # 先同步 secret 与表结构、再部署新代码，缩小「新代码已上线但
+      # secret/表还没就绪」的窗口。首次部署时 Worker/数据库可能还不存在，
+      # 这一步失败不阻断，后面的严格步骤会再做一遍。
+      - name: Sync secrets and schema (pre-deploy, best effort)
+        continue-on-error: true
+        run: |
+          bash .github/scripts/sync-secrets.sh
+          npx wrangler d1 execute cronjob_db --remote --file=src/schema.sql
 
       - name: Deploy Worker
         run: npx wrangler deploy
@@ -38,17 +59,4 @@ jobs:
         run: npx wrangler d1 execute cronjob_db --remote --file=src/schema.sql
 
       - name: Sync secrets
-        run: |
-          # pipefail：secret list 失败时中止，防止 EXISTING 误为空导致 TOKEN_ENC_KEY 被覆盖
-          set -eo pipefail
-          EXISTING=$(npx wrangler secret list | jq -r '.[].name')
-
-          if ! echo "$EXISTING" | grep -qx 'TOKEN_ENC_KEY'; then
-            openssl rand -hex 32 | npx wrangler secret put TOKEN_ENC_KEY
-          fi
-
-          if [ -n "$ADMIN_PASSWORD" ]; then
-            printf '%s' "$ADMIN_PASSWORD" | npx wrangler secret put ADMIN_PASSWORD
-          else
-            echo "::warning::ADMIN_PASSWORD secret is not set"
-          fi
+        run: bash .github/scripts/sync-secrets.sh
