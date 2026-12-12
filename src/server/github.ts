@@ -134,6 +134,7 @@ export type WorkflowRunSummary = {
   /** GitHub 侧最近更新时间；run 已完成时即结束时间 */
   updated_at: number;
   head_branch: string | null;
+  head_sha: string | null;
   status: "queued" | "in_progress" | "completed";
   conclusion: string | null;
   html_url: string;
@@ -180,6 +181,7 @@ export async function listWorkflowRuns(
         created_at: string;
         updated_at: string;
         head_branch: string | null;
+        head_sha: string | null;
         status: string;
         conclusion: string | null;
         html_url: string;
@@ -190,6 +192,7 @@ export async function listWorkflowRuns(
       created_at: Date.parse(r.created_at),
       updated_at: Date.parse(r.updated_at),
       head_branch: r.head_branch,
+      head_sha: r.head_sha ?? null,
       status: r.status as WorkflowRunSummary["status"],
       conclusion: r.conclusion,
       html_url: r.html_url,
@@ -227,6 +230,7 @@ export async function getWorkflowRun(
       created_at: string;
       updated_at: string;
       head_branch: string | null;
+      head_sha: string | null;
       status: string;
       conclusion: string | null;
       html_url: string;
@@ -238,6 +242,7 @@ export async function getWorkflowRun(
         created_at: Date.parse(r.created_at),
         updated_at: Date.parse(r.updated_at),
         head_branch: r.head_branch,
+        head_sha: r.head_sha ?? null,
         status: r.status as WorkflowRunSummary["status"],
         conclusion: r.conclusion,
         html_url: r.html_url,

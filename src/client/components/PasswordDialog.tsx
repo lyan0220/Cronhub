@@ -27,7 +27,7 @@ export default function PasswordDialog({ open, onClose }: Props) {
     e?.preventDefault();
     const errs: typeof fieldErr = {};
     if (!current) errs.current = "请输入当前密码";
-    if (next.length < 8) errs.next = "新密码至少 8 位";
+    if (next.length < 12) errs.next = "新密码至少 12 位";
     if (next.length > 100) errs.next = "新密码过长（≤100 位）";
     if (next !== confirm) errs.confirm = "两次输入的新密码不一致";
     setFieldErr(errs);
@@ -64,7 +64,7 @@ export default function PasswordDialog({ open, onClose }: Props) {
                 onChange={e => setCurrent(e.target.value)} />
             )}
           </Field>
-          <Field label="新密码" hint="至少 8 位" error={fieldErr.next ?? null}>
+          <Field label="新密码" hint="至少 12 位" error={fieldErr.next ?? null}>
             {({ id, describedBy }) => (
               <Input id={id} aria-describedby={describedBy} type="password" autoComplete="new-password"
                 invalid={!!fieldErr.next} value={next}

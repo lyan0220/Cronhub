@@ -6,6 +6,7 @@ import { assertChannelsExist } from "./jobs";
 import { parseIdParam, parseJsonObject } from "../body";
 import { DEFAULT_HEARTBEAT_RETENTION_DAYS, KEY_HEARTBEATS_RETENTION, getSetting, getStatusPage, setSetting, setStatusPage } from "../settings";
 import type { Env, MonitorRow } from "../types";
+import { decryptSecret, encryptSecret } from "../crypto";
 
 const monitorRoutes = new Hono<{ Bindings: Env }>();
 
@@ -123,6 +124,7 @@ function validateMonitorBody(body: Record<string, unknown>): { ok: true; data: M
   const notify = body.notify === 1 || body.notify === true ? 1 : 0;
   let notify_channel_ids: string | null = null;
   if (Array.isArray(body.notify_channel_ids)) {
+    if (body.notify_channel_ids.length > 50) return { ok: false, error: "通知渠道选择过多（≤50 个）" };
     const ids = [...new Set(body.notify_channel_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
     notify_channel_ids = ids.length ? JSON.stringify(ids) : null;
   }
@@ -189,12 +191,17 @@ monitorRoutes.get("/", async (c) => {
   )
     .bind(now - DAY, now - DAY, now - 7 * DAY, now - 7 * DAY, now - DAY)
     .all();
-  const list = (rows.results ?? []).map((r) => {
+  const list = await Promise.all((rows.results ?? []).map(async (r) => {
     const row = r as Record<string, unknown>;
     const total24 = (row.hb_24h_total as number) ?? 0;
     const up24 = (row.hb_24h_up as number) ?? 0;
     const total7d = (row.hb_7d_total as number) ?? 0;
     const up7d = (row.hb_7d_up as number) ?? 0;
+    // headers_json 入库为密文，列表接口解密后返回供管理员编辑（旧明文兼容）
+    if (typeof row.headers_json === "string" && row.headers_json) {
+      try { row.headers_json = await decryptSecret(row.headers_json, c.env.TOKEN_ENC_KEY); }
+      catch { row.headers_json = null; }
+    }
     return {
       ...row,
       // 旧版数字（0 = 任意 2xx）统一规范为新字符串形式，前端表单直接可用
@@ -203,7 +210,7 @@ monitorRoutes.get("/", async (c) => {
       uptime_24h: total24 > 0 ? Math.round((up24 / total24) * 100) : null,
       uptime_7d: total7d > 0 ? Math.round((up7d / total7d) * 100) : null,
     };
-  });
+  }));
   return c.json({ ok: true, data: list });
 });
 
@@ -267,18 +274,20 @@ monitorRoutes.post("/", async (c) => {
   if (chErr) return c.json({ ok: false, error: chErr }, 400);
 
   const now = Date.now();
+  const headersStored = v.data.headers_json ? await encryptSecret(v.data.headers_json, c.env.TOKEN_ENC_KEY) : null;
   const r = await c.env.DB.prepare(
     `INSERT INTO monitors (name, url, method, expected_status, keyword, headers_json, timeout_ms, interval_seconds,
        enabled, notify, notify_channel_ids, fail_threshold, on_down_job_id, on_up_job_id,
        pause_start, pause_end, timezone, status, fail_streak, next_run_at, created_at, updated_at)
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, ?, 'pending', 0, ?, ?, ?)`,
   )
-    .bind(v.data.name, v.data.url, v.data.method, v.data.expected_status, v.data.keyword, v.data.headers_json,
+    .bind(v.data.name, v.data.url, v.data.method, v.data.expected_status, v.data.keyword, headersStored,
       v.data.timeout_ms, v.data.interval_seconds, v.data.enabled, v.data.notify, v.data.notify_channel_ids,
       v.data.fail_threshold, v.data.on_down_job_id, v.data.on_up_job_id,
       v.data.pause_start, v.data.pause_end, v.data.timezone, now, now, now)
     .run();
   const monitor = await c.env.DB.prepare("SELECT * FROM monitors WHERE id=?").bind(r.meta.last_row_id).first<MonitorRow>();
+  if (monitor) monitor.headers_json = v.data.headers_json;
   return c.json({ ok: true, data: monitor }, 201);
 });
 
@@ -297,6 +306,7 @@ monitorRoutes.put("/:id", async (c) => {
   if (chErr) return c.json({ ok: false, error: chErr }, 400);
 
   const now = Date.now();
+  const headersStored = v.data.headers_json ? await encryptSecret(v.data.headers_json, c.env.TOKEN_ENC_KEY) : null;
   // 换了探测目标：旧结论不再有意义，重置状态机，避免下次探测成功时对新目标误触发恢复联动
   const targetChanged = monitor.url !== v.data.url || monitor.method !== v.data.method;
   const status = targetChanged ? "pending" : monitor.status;
@@ -306,12 +316,13 @@ monitorRoutes.put("/:id", async (c) => {
        interval_seconds=?, enabled=?, notify=?, notify_channel_ids=?, fail_threshold=?, on_down_job_id=?, on_up_job_id=?,
        status=?, fail_streak=?, next_run_at=?, updated_at=?, pause_start=?, pause_end=?, timezone=? WHERE id=?`,
   )
-    .bind(v.data.name, v.data.url, v.data.method, v.data.expected_status, v.data.keyword, v.data.headers_json,
+    .bind(v.data.name, v.data.url, v.data.method, v.data.expected_status, v.data.keyword, headersStored,
       v.data.timeout_ms, v.data.interval_seconds, v.data.enabled, v.data.notify, v.data.notify_channel_ids,
       v.data.fail_threshold, v.data.on_down_job_id, v.data.on_up_job_id, status, failStreak, now, now,
       v.data.pause_start, v.data.pause_end, v.data.timezone, id)
     .run();
   const updated = await c.env.DB.prepare("SELECT * FROM monitors WHERE id=?").bind(id).first<MonitorRow>();
+  if (updated) updated.headers_json = v.data.headers_json;
   return c.json({ ok: true, data: updated });
 });
 

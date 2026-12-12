@@ -42,6 +42,20 @@ export async function decryptText(enc: string, secret: string): Promise<string> 
   return new TextDecoder().decode(pt);
 }
 
+// 带版本前缀的机密字段加密（通知 Webhook URL、监控自定义请求头等）：
+// 入库时 enc:v1:<AES-GCM base64>；无前缀的值视为旧版明文原样返回，
+// 这样存量数据无需迁移即可继续工作，下次编辑保存时自动升级为密文。
+const SECRET_PREFIX = "enc:v1:";
+
+export async function encryptSecret(plain: string, secret: string): Promise<string> {
+  return SECRET_PREFIX + (await encryptText(plain, secret));
+}
+
+export async function decryptSecret(stored: string, secret: string): Promise<string> {
+  if (!stored.startsWith(SECRET_PREFIX)) return stored;
+  return decryptText(stored.slice(SECRET_PREFIX.length), secret);
+}
+
 export function tokenFingerprint(token: string): string {
   return `****${token.slice(-4)}`;
 }
@@ -136,7 +150,8 @@ export async function verifyPasswordHash(stored: string, pw: string): Promise<bo
   const [alg, iterStr, saltB64, hashB64] = stored.split("$");
   if (alg !== "pbkdf2-sha256") return false;
   const iterations = Number(iterStr);
-  if (!Number.isSafeInteger(iterations) || iterations < 1) return false;
+  // 上限防篡改：库中迭代次数被改成天文数字时，登录不应被 PBKDF2 拖死
+  if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 1_000_000) return false;
   let salt: Uint8Array, b: Uint8Array;
   try {
     salt = b64urlDecode(saltB64);

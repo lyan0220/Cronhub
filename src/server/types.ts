@@ -9,6 +9,8 @@ export type Env = {
   ADMIN_PASSWORD: string;
   TOKEN_ENC_KEY: string;
   RATE_LIMITER?: RateLimiterBinding;
+  /** 公开状态页限流（配额比登录宽松，见 wrangler.jsonc）；测试环境可不注入 */
+  STATUS_RATE_LIMITER?: RateLimiterBinding;
 };
 
 export type AccountRow = {

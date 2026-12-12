@@ -134,7 +134,19 @@ export async function runDueJobs(
     // 防止单任务异常导致整个调度循环中止、scheduled handler reject。
     try {
       const v = validateSchedule(JSON.parse(job.schedule_json));
-      if (!v.ok) return; // 调度规则损坏：跳过（不发触发，也不推进时间）
+      if (!v.ok) {
+        // 调度规则损坏：记一条失败并把 next_run_at 冷却推进 30 分钟（乐观锁，
+        // 与下方 catch 的兜底一致）。若只 return 不推进，坏任务会一直排在
+        // ORDER BY next_run_at LIMIT 30 的队首，30 个就能堵死后面所有到期任务。
+        failed++;
+        await recordRun(env, job.id, "schedule", "failed", 0, `调度规则损坏: ${v.error}`.slice(0, 500));
+        await env.DB.prepare(
+          "UPDATE jobs SET next_run_at=?, updated_at=? WHERE id=? AND next_run_at=? AND enabled=1",
+        )
+          .bind(now + 30 * 60_000, now, job.id, job.next_run_at)
+          .run();
+        return;
+      }
       // 基于原计划时间累加，避免累积漂移；若算出的时间仍在过去（停机/漏跑积压），
       // 从 now 重算快进：本轮立即补发这一次，之后恢复正常节奏，而不是每分钟
       // 一轮逐个补发积压的每一次（补偿式连发）。

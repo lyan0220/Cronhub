@@ -2,6 +2,7 @@
 // 告警是尽力而为——超时单次尝试、任何失败静默返回 false，绝不允许告警
 // 故障反过来拖垮或打断调度循环本身。
 import type { SubrequestBudget } from "./budget";
+import { decryptSecret } from "./crypto";
 import type { Env } from "./types";
 import { checkPublicUrl } from "./ssrf";
 
@@ -22,14 +23,38 @@ export type ChannelRow = {
   updated_at: number;
 };
 
+/** 入库的 url 是密文（旧数据为明文，decryptSecret 兼容）；内部使用前统一解密。
+ * 单个渠道解密失败（TOKEN_ENC_KEY 变更）只让该渠道 url 置空、发送静默失败，
+ * 不拖垮其余渠道。返回的 ChannelRow.url 永远是明文，只供服务端内部使用，
+ * 对外接口必须经 maskChannelUrl 掩码后再返回。 */
+async function decryptChannel(env: Env, row: ChannelRow): Promise<ChannelRow> {
+  try {
+    return { ...row, url: await decryptSecret(row.url, env.TOKEN_ENC_KEY) };
+  } catch {
+    return { ...row, url: "" };
+  }
+}
+
 export async function getChannels(env: Env): Promise<ChannelRow[]> {
   const rows = await env.DB.prepare("SELECT * FROM notify_channels ORDER BY id").all<ChannelRow>();
-  return rows.results ?? [];
+  return Promise.all((rows.results ?? []).map((row) => decryptChannel(env, row)));
 }
 
 export async function getChannel(env: Env, id: number): Promise<ChannelRow | null> {
   const row = await env.DB.prepare("SELECT * FROM notify_channels WHERE id=?").bind(id).first<ChannelRow>();
-  return row ?? null;
+  return row ? decryptChannel(env, row) : null;
+}
+
+/** Webhook 地址对外掩码：只露 origin 与末 4 位（Telegram bot token、Bark key、
+ * 企业微信 key 都在路径/查询里，绝不能随列表接口全量返回）。 */
+export function maskChannelUrl(url: string): string {
+  if (!url) return "";
+  try {
+    const u = new URL(url);
+    return `${u.origin}/****${url.slice(-4)}`;
+  } catch {
+    return `****${url.slice(-4)}`;
+  }
 }
 
 export type NotifyPayload = {
