@@ -276,10 +276,10 @@ export default function NotifyDialog({ open, onClose }: { open: boolean; onClose
               </Select>
             )}
           </Field>
-          <Field label="Webhook 地址" hint={typeof editing === "object" ? `当前地址 ${editing.url}，留空保持不变` : activeHint?.hint} error={fieldErr.url ?? null}>
+          <Field label="Webhook 地址" hint={typeof editing === "object" ? `当前地址 ${editing.url}，留空保持不变。${activeHint?.hint ?? ""}` : activeHint?.hint} error={fieldErr.url ?? null}>
             {({ id, describedBy }) => (
               <Input id={id} aria-describedby={describedBy} invalid={!!fieldErr.url}
-                value={url} placeholder={typeof editing === "object" ? "留空保持原地址，或粘贴新地址" : activeHint?.placeholder} className="font-mono text-xs"
+                value={url} placeholder={activeHint?.placeholder} className="font-mono text-xs"
                 onChange={e => setUrl(e.target.value)} />
             )}
           </Field>
