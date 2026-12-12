@@ -13,7 +13,7 @@ passwordRoutes.post("/", async (c) => {
   if (!body) return c.json({ ok: false, error: "请求体必须是 JSON 对象" }, 400);
   const current = typeof body.current === "string" ? body.current : "";
   const next = typeof body.next === "string" ? body.next : "";
-  if (next.length < 8) return c.json({ ok: false, error: "新密码至少 8 位" }, 400);
+  if (next.length < 12) return c.json({ ok: false, error: "新密码至少 12 位" }, 400);
   if (next.length > 100) return c.json({ ok: false, error: "新密码过长（≤100 位）" }, 400);
 
   const state = await getAuthState(c.env);

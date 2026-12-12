@@ -39,10 +39,10 @@ describe("修改管理员密码", () => {
     expect(db.settings.size).toBe(0);
   });
 
-  it("新密码少于 8 位返回 400", async () => {
+  it("新密码少于 12 位返回 400", async () => {
     const res = await req("/", {
       method: "POST",
-      body: JSON.stringify({ current: "old-pw-123", next: "short" }),
+      body: JSON.stringify({ current: "old-pw-123", next: "elevenchars" }),
     });
     expect(res.status).toBe(400);
   });

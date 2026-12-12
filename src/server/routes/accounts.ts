@@ -30,7 +30,7 @@ accountRoutes.post("/", async (c) => {
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const token = typeof body.token === "string" ? body.token.trim() : "";
   if (!name || name.length > 100) return c.json({ ok: false, error: "备注名必填（≤100 字）" }, 400);
-  if (token.length < 20) return c.json({ ok: false, error: "token 长度太短，请粘贴完整的 PAT" }, 400);
+  if (token.length < 20 || token.length > 500) return c.json({ ok: false, error: "token 长度不合法，请粘贴完整的 PAT" }, 400);
 
   let github_login: string | null = null;
   let status = "unknown";
@@ -84,22 +84,32 @@ accountRoutes.put("/:id", async (c) => {
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : account.name;
   if (name.length > 100) return c.json({ ok: false, error: "备注名必填（≤100 字）" }, 400);
   const newToken = typeof body.token === "string" && body.token.trim() ? body.token.trim() : null;
-  if (newToken && newToken.length < 20) return c.json({ ok: false, error: "token 长度太短" }, 400);
+  if (newToken && (newToken.length < 20 || newToken.length > 500)) return c.json({ ok: false, error: "token 长度不合法" }, 400);
 
   const now = Date.now();
   if (newToken) {
+    // 与 POST 一致：要求验证时先验证、失败不保存（旧 token 保持可用），
+    // 而不是先覆盖再返回 200 让前端误以为成功。
+    let github_login: string | null = null;
+    let status = "unknown";
+    let last_verified_at: number | null = null;
+    if (body.verify === true) {
+      const v = await verifyGithubToken(newToken);
+      if (!v.ok) return c.json({ ok: false, error: `Token 验证失败：${v.error}` }, 400);
+      github_login = v.login;
+      status = "ok";
+      last_verified_at = now;
+    }
     const token_encrypted = await encryptText(newToken, c.env.TOKEN_ENC_KEY);
     await c.env.DB.prepare(
       "UPDATE accounts SET name=?, token_encrypted=?, token_fingerprint=?, updated_at=? WHERE id=?",
     )
       .bind(name, token_encrypted, tokenFingerprint(newToken), now, id)
       .run();
-    if (body.verify === true) {
-      const v = await verifyGithubToken(newToken);
-      await c.env.DB.prepare(
-        "UPDATE accounts SET github_login=?, status=?, last_verified_at=?, updated_at=? WHERE id=?",
-      ).bind(v.ok ? v.login : null, v.ok ? "ok" : "invalid", now, now, id).run();
-    }
+    // 换了 token 就重置验证状态：未验证的新 token 不能沿用旧 token 的 ok/login
+    await c.env.DB.prepare(
+      "UPDATE accounts SET github_login=?, status=?, last_verified_at=?, updated_at=? WHERE id=?",
+    ).bind(github_login, status, last_verified_at, now, id).run();
   } else {
     await c.env.DB.prepare("UPDATE accounts SET name=?, updated_at=? WHERE id=?").bind(name, now, id).run();
   }

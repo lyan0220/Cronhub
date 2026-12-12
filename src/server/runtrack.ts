@@ -5,7 +5,7 @@
 import type { SubrequestBudget } from "./budget";
 import { decryptText } from "./crypto";
 import { getWorkflowRun, listWorkflowRuns, type WorkflowRunSummary } from "./github";
-import { notifyWorkflowFailed, sendNotify, type ChannelRow, type NotifyPayload } from "./notify";
+import { getChannels, notifyWorkflowFailed, sendNotify, type ChannelRow, type NotifyPayload } from "./notify";
 import type { AccountRow, Env, JobRow } from "./types";
 
 /** 触发后超过这么久仍没等到 workflow 完成（或连 run 都没匹配到）就放弃，
@@ -104,7 +104,7 @@ export async function pollGhRuns(
   }
   let channels: ChannelRow[] = [];
   try {
-    channels = await env.DB.prepare("SELECT * FROM notify_channels ORDER BY id").all<ChannelRow>().then((r) => r.results ?? []);
+    channels = await getChannels(env);
   } catch { /* 视同无渠道，只回填状态不发通知 */ }
 
   const notifications: Array<{ channels: ChannelRow[]; payload: NotifyPayload }> = [];
@@ -264,8 +264,14 @@ async function matchRun(
     .filter((r) => r.created_at >= windowStart && r.created_at <= now)
     .filter((r) => !taken.has(r.run_id))
     .filter((r) => {
-      const expectedRef = row.trigger_type === "workflow_dispatch" ? (row.ref || "main") : null;
-      return expectedRef === null || r.head_branch === expectedRef;
+      if (row.trigger_type !== "workflow_dispatch") return true;
+      const ref = row.ref || "main";
+      // ref 可能是分支、tag、refs/heads/*、refs/tags/* 或 40 位 SHA（任务校验
+      // 都允许），而 GitHub 的 head_branch 只是分支/tag 名：直接相等比较会让
+      // 后几类永远匹配不上。SHA 改用 head_sha 比对。
+      if (/^[0-9a-f]{40}$/i.test(ref)) return r.head_sha?.toLowerCase() === ref.toLowerCase();
+      const branch = ref.replace(/^refs\/(heads|tags)\//, "");
+      return r.head_branch === branch;
     });
   if (candidates.length === 0) return null;
   // created_at 最接近 triggered_at 者

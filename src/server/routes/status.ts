@@ -10,6 +10,14 @@ const BEATS = 40;
 // 公开状态页数据：只暴露配置选中的启用中监控，地址/错误详情在服务端裁剪
 // （心跳保留状态码与耗时供悬停展示，error_message 不出库）。
 statusRoutes.get("/:slug", async (c) => {
+  // 公开接口限流：每请求最多打 20 个监控的统计查询，无限流时刷接口即可烧 D1 读数。
+  // 配额在 wrangler.jsonc 单独配置（比登录的 5 次/分宽松，容纳页面 30s 轮询与多标签页）。
+  const rl = c.env.STATUS_RATE_LIMITER;
+  if (rl) {
+    const ip = c.req.header("CF-Connecting-IP") ?? "unknown";
+    const r = await rl.limit({ key: `status:${ip}` });
+    if (!r.success) return c.json({ ok: false, error: "请求过于频繁，请稍后再试" }, 429);
+  }
   const cfg = await getStatusPage(c.env);
   const slug = c.req.param("slug");
   if (!cfg || cfg.enabled !== 1 || cfg.slug !== slug) {

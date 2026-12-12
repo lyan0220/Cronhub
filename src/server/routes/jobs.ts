@@ -56,7 +56,7 @@ function validateJobBody(body: Record<string, unknown>): { ok: true; data: JobIn
   const account_id = Number(body.account_id);
   if (!Number.isInteger(account_id) || account_id < 1) return { ok: false, error: "请选择账号" };
   const repo = typeof body.repo === "string" ? body.repo.trim() : "";
-  if (!isValidRepo(repo)) return { ok: false, error: "仓库格式应为 owner/repo" };
+  if (repo.length > 200 || !isValidRepo(repo)) return { ok: false, error: "仓库格式应为 owner/repo" };
   const trigger_type = body.trigger_type;
   if (trigger_type !== "workflow_dispatch" && trigger_type !== "repository_dispatch")
     return { ok: false, error: "触发类型必须是 workflow_dispatch / repository_dispatch" };
@@ -66,10 +66,10 @@ function validateJobBody(body: Record<string, unknown>): { ok: true; data: JobIn
   let ref: string | null = null;
   if (trigger_type === "workflow_dispatch") {
     workflow_id = typeof body.workflow_id === "string" ? body.workflow_id.trim() : "";
-    if (!SLUG_RE.test(workflow_id) || hasDotSegment(workflow_id) || workflow_id.includes(".."))
+    if (workflow_id.length > 200 || !SLUG_RE.test(workflow_id) || hasDotSegment(workflow_id) || workflow_id.includes(".."))
       return { ok: false, error: "请填写 workflow 文件名（如 run.yml）或 workflow ID" };
     ref = typeof body.ref === "string" && body.ref.trim() ? body.ref.trim() : "main";
-    if (!isValidRef(ref)) return { ok: false, error: "分支 / 标签名非法（如 main、feature/x、v1.0）" };
+    if (ref.length > 200 || !isValidRef(ref)) return { ok: false, error: "分支 / 标签名非法（如 main、feature/x、v1.0）" };
   } else {
     event_type = typeof body.event_type === "string" ? body.event_type.trim() : "";
     if (!event_type || event_type.length > 100) return { ok: false, error: "请填写 repository_dispatch 事件类型" };
@@ -77,6 +77,7 @@ function validateJobBody(body: Record<string, unknown>): { ok: true; data: JobIn
 
   let inputs_json: string | null = null;
   if (typeof body.inputs_json === "string" && body.inputs_json.trim()) {
+    if (body.inputs_json.length > 16_384) return { ok: false, error: "inputs / payload 过大（≤16KB）" };
     try {
       const v = JSON.parse(body.inputs_json);
       if (typeof v !== "object" || v === null || Array.isArray(v)) throw new Error();
@@ -95,6 +96,7 @@ function validateJobBody(body: Record<string, unknown>): { ok: true; data: JobIn
   // 失败通知渠道：数组（可多选）序列化为 JSON；缺省/空数组 = 全部渠道（NULL）
   let notify_channel_ids: string | null = null;
   if (Array.isArray(body.notify_channel_ids)) {
+    if (body.notify_channel_ids.length > 50) return { ok: false, error: "通知渠道选择过多（≤50 个）" };
     const ids = [...new Set(body.notify_channel_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
     notify_channel_ids = ids.length ? JSON.stringify(ids) : null;
   }
@@ -174,7 +176,7 @@ jobRoutes.post("/:id/toggle", async (c) => {
     // 损坏会按既有逻辑跳过并推进冷却时间，任务列表里的「下次运行」暂时失真。
     try {
       const sv = validateSchedule(JSON.parse(job.schedule_json));
-      if (sv.ok) nextRun = computeNextRun(sv.rule, Date.now());
+      if (sv.ok) nextRun = computeNextRun(sv.rule, Date.now(), Math.random, job.timezone ?? undefined);
     } catch { /* 规则损坏，保持原值 */ }
   }
   // 手动启停顺带清零 fail_streak：启停都是管理员在场操作，旧计数对下一次

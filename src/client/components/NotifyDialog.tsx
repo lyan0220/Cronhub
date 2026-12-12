@@ -42,8 +42,8 @@ const SAMPLE_NOTIFY = [
 ].join("\n");
 
 /**
- * 通知渠道管理：渠道列表（地址明文可见、随时编辑）+ 单渠道测试 + 全局自动停用阈值。
- * 任务在表单里选择「失败通知」发到哪个渠道。
+ * 通知渠道管理：渠道列表（地址只显示掩码，编辑时留空保持原地址）+ 单渠道测试
+ * + 全局自动停用阈值。任务在表单里选择「失败通知」发到哪个渠道。
  */
 export default function NotifyDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const toast = useToast();
@@ -93,14 +93,16 @@ export default function NotifyDialog({ open, onClose }: { open: boolean; onClose
 
   function openEdit(ch: ChannelView) {
     setEditing(ch);
-    setName(ch.name); setType(ch.type); setUrl(ch.url); // 地址明文预填，可直接改
+    setName(ch.name); setType(ch.type); setUrl(""); // 地址不回填明文，留空保持原地址
     setFieldErr({});
   }
 
   async function saveChannel() {
     const errs: typeof fieldErr = {};
     if (!name.trim()) errs.name = "渠道名称不能为空";
-    if (!/^https:\/\//.test(url.trim())) errs.url = "请粘贴 https:// 开头的完整 Webhook 地址";
+    // 新增必填；编辑时留空 = 保持原地址，填了才校验格式
+    if ((editing === "new" || url.trim()) && !/^https:\/\//.test(url.trim()))
+      errs.url = "请粘贴 https:// 开头的完整 Webhook 地址";
     setFieldErr(errs);
     if (Object.values(errs).some(Boolean)) return;
     setBusy(true);
@@ -274,10 +276,10 @@ export default function NotifyDialog({ open, onClose }: { open: boolean; onClose
               </Select>
             )}
           </Field>
-          <Field label="Webhook 地址" hint={activeHint?.hint} error={fieldErr.url ?? null}>
+          <Field label="Webhook 地址" hint={typeof editing === "object" ? `当前地址 ${editing.url}，留空保持不变` : activeHint?.hint} error={fieldErr.url ?? null}>
             {({ id, describedBy }) => (
               <Input id={id} aria-describedby={describedBy} invalid={!!fieldErr.url}
-                value={url} placeholder={activeHint?.placeholder} className="font-mono text-xs"
+                value={url} placeholder={typeof editing === "object" ? "留空保持原地址，或粘贴新地址" : activeHint?.placeholder} className="font-mono text-xs"
                 onChange={e => setUrl(e.target.value)} />
             )}
           </Field>

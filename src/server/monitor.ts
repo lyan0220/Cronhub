@@ -10,6 +10,7 @@ import {
   getSetting,
 } from "./settings";
 import { checkPublicUrl, isDangerousHeader } from "./ssrf";
+import { decryptSecret } from "./crypto";
 import type { Env, MonitorRow } from "./types";
 
 /** 单轮探测并发度：单探测最坏 30s 超时，并发 5 压住 cron 触发的墙钟窗口。 */
@@ -158,11 +159,15 @@ export async function probeMonitor(
     } catch { /* headers_json 损坏按默认头兜底，创建时已校验过 */ }
   }
 
+  // 整个探测（含重定向链）共享一个总超时预算，而不是每跳重置：
+  // 否则 3 跳重定向最坏可达 4×timeout_ms，拖长 cron 墙钟窗口。
+  const deadline = started + monitor.timeout_ms;
+  const hopSignal = () => AbortSignal.timeout(Math.max(1, Math.round(deadline - performance.now())));
   let res: Response;
   try {
     let target = urlCheck.url.href;
     res = await fetchFn(target, {
-      method: monitor.method, headers, redirect: "manual", signal: AbortSignal.timeout(monitor.timeout_ms),
+      method: monitor.method, headers, redirect: "manual", signal: hopSignal(),
     });
     for (let hop = 0; hop < 3 && res.status >= 300 && res.status < 400; hop++) {
       const location = res.headers.get("location");
@@ -178,15 +183,21 @@ export async function probeMonitor(
           error: `重定向目标不安全：${nextCheck.error}`,
         };
       }
-      if (budget && !budget.tryAcquire()) break;
+      if (budget && !budget.tryAcquire()) {
+        // 预算耗尽不是目标站点故障：抛出让本轮跳过（不记心跳、不判 down、
+        // 不触发联动），而不是把 3xx 当最终响应误判离线。
+        await drainBody(res);
+        throw new BudgetExhaustedError();
+      }
       await drainBody(res);
       if (next.origin !== new URL(target).origin) headers = { ...DEFAULT_HEADERS };
       target = nextCheck.url.href;
       res = await fetchFn(target, {
-        method: monitor.method, headers, redirect: "manual", signal: AbortSignal.timeout(monitor.timeout_ms),
+        method: monitor.method, headers, redirect: "manual", signal: hopSignal(),
       });
     }
   } catch (e) {
+    if (e instanceof BudgetExhaustedError) throw e;
     const err = e as Error;
     // Workers 上超时抛 TimeoutError；部分运行时以 AbortError 表现，一并识别
     const timedOut = err.name === "TimeoutError" || err.name === "AbortError";
@@ -256,7 +267,16 @@ export async function probeAndRecord(
   budget?: SubrequestBudget,
   reserved = false,
 ): Promise<ProbeOutcome> {
-  const result = await probeMonitor(monitor, fetchFn, budget, reserved);
+  // headers_json 入库为密文（旧数据明文兼容）；探测前解密，解密失败按无自定义头处理
+  let probeTarget = monitor;
+  if (monitor.headers_json) {
+    try {
+      probeTarget = { ...monitor, headers_json: await decryptSecret(monitor.headers_json, env.TOKEN_ENC_KEY) };
+    } catch {
+      probeTarget = { ...monitor, headers_json: null };
+    }
+  }
+  const result = await probeMonitor(probeTarget, fetchFn, budget, reserved);
   await env.DB.prepare(
     "INSERT INTO heartbeats (monitor_id, created_at, status, http_status, latency_ms, error_message) VALUES (?,?,?,?,?,?)",
   )

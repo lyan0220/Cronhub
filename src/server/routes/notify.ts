@@ -1,5 +1,6 @@
 import { Hono } from "hono";
-import { getChannel, getChannels, isNotifyType, notifyTest, sendNotify, type ChannelRow } from "../notify";
+import { getChannel, getChannels, isNotifyType, maskChannelUrl, notifyTest, sendNotify, type ChannelRow } from "../notify";
+import { encryptSecret } from "../crypto";
 import { parseIdParam, parseJsonObject } from "../body";
 import { checkPublicUrl } from "../ssrf";
 import { KEY_AUTO_PAUSE_THRESHOLD, getAutoPauseThreshold, setSetting } from "../settings";
@@ -13,6 +14,7 @@ function validateBody(body: Record<string, unknown>): { ok: true; name: string; 
   if (!isNotifyType(body.type)) return { ok: false, error: "通知渠道类型不合法" };
   // url 为空 = 编辑时保持原地址（不回填，避免误碰覆盖）
   const url = typeof body.url === "string" ? body.url.trim() : "";
+  if (url.length > 2048) return { ok: false, error: "Webhook 地址过长（≤2048 字符）" };
   if (url) {
     const urlCheck = checkPublicUrl(url, true);
     if (!urlCheck.ok) return { ok: false, error: urlCheck.error };
@@ -21,10 +23,12 @@ function validateBody(body: Record<string, unknown>): { ok: true; name: string; 
 }
 
 function view(ch: ChannelRow) {
-  return { id: ch.id, name: ch.name, type: ch.type, url: ch.url };
+  // 地址只返回掩码（origin + 末 4 位）：完整 URL 含渠道凭据，不出服务端。
+  // 编辑时 url 留空 = 保持原地址，填新地址才覆盖（validateBody 已支持）。
+  return { id: ch.id, name: ch.name, type: ch.type, url: maskChannelUrl(ch.url) };
 }
 
-// ---- 渠道管理（地址明文返回：单管理员系统，页面内需可查看与二次编辑）----
+// ---- 渠道管理（地址加密入库、接口只返回掩码）----
 
 notifyRoutes.get("/channels", async (c) => {
   const channels = await getChannels(c.env);
@@ -41,7 +45,7 @@ notifyRoutes.post("/channels", async (c) => {
   const r = await c.env.DB.prepare(
     "INSERT INTO notify_channels (name, type, url, created_at, updated_at) VALUES (?,?,?,?,?)",
   )
-    .bind(v.name, v.type, v.url, now, now)
+    .bind(v.name, v.type, await encryptSecret(v.url, c.env.TOKEN_ENC_KEY), now, now)
     .run();
   const row = await getChannel(c.env, r.meta.last_row_id);
   return c.json({ ok: true, data: row ? view(row) : null }, 201);
@@ -59,7 +63,7 @@ notifyRoutes.put("/channels/:id", async (c) => {
   await c.env.DB.prepare(
     "UPDATE notify_channels SET name=?, type=?, url=?, updated_at=? WHERE id=?",
   )
-    .bind(v.name, v.type, v.url ?? ch.url, Date.now(), id)
+    .bind(v.name, v.type, v.url ? await encryptSecret(v.url, c.env.TOKEN_ENC_KEY) : await encryptSecret(ch.url, c.env.TOKEN_ENC_KEY), Date.now(), id)
     .run();
   const row = await getChannel(c.env, id);
   return c.json({ ok: true, data: row ? view(row) : null });

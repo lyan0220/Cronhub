@@ -99,13 +99,14 @@ describe("notify 渠道路由", () => {
   beforeEach(() => vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000));
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-  it("GET /channels 列出渠道（明文地址，供查看与二次编辑）", async () => {
+  it("GET /channels 列出渠道（地址掩码，不泄露完整 Webhook）", async () => {
     const { env, db } = makeEnv();
     db.channels.push(channel());
     const res = await notifyRoutes.request("/channels", {}, env);
     const json = (await res.json()) as { data: { channels: Array<{ id: number; name: string; url: string }> } };
     expect(json.data.channels).toHaveLength(1);
-    expect(json.data.channels[0].url).toContain("key=abc");
+    expect(json.data.channels[0].url).toBe("https://qyapi.weixin.qq.com/****=abc");
+    expect(json.data.channels[0].url).not.toContain("key=");
   });
 
   it("POST 校验名称/类型/URL 后创建", async () => {
@@ -141,13 +142,16 @@ describe("notify 渠道路由", () => {
     }, env);
     const keepJson = (await keep.json()) as { data: { name: string; url: string } };
     expect(keepJson.data.name).toBe("改名");
-    expect(keepJson.data.url).toContain("key=abc"); // 未覆盖
+    expect(keepJson.data.url).toBe("https://qyapi.weixin.qq.com/****=abc"); // 未覆盖（掩码不变）
+    expect(String(db.channels[0].url)).toMatch(/^enc:v1:/); // 旧明文编辑后升级为密文
     const replace = await notifyRoutes.request("/channels/1", {
       method: "PUT", body: JSON.stringify({ name: "改名", type: "wecom", url: "https://new.example.com/hook" }),
       headers: { "Content-Type": "application/json" },
     }, env);
     const repJson = (await replace.json()) as { data: { url: string } };
-    expect(repJson.data.url).toBe("https://new.example.com/hook");
+    expect(repJson.data.url).toBe("https://new.example.com/****hook");
+    expect(String(db.channels[0].url)).toMatch(/^enc:v1:/);
+    expect(String(db.channels[0].url)).not.toContain("new.example.com");
   });
 
   it("DELETE 删除渠道", async () => {
