@@ -341,8 +341,9 @@ class FakeStmt {
             hb_24h_up: t24.filter((h) => h.status === "up").length,
             hb_7d_total: t7.length,
             hb_7d_up: t7.filter((h) => h.status === "up").length,
+            // 真实 SQL 是 CAST(AVG(...) AS INTEGER) 截断，不是四舍五入
             avg_latency_24h: lat.length
-              ? Math.round(lat.reduce((s, h) => s + (h.latency_ms as number), 0) / lat.length)
+              ? Math.trunc(lat.reduce((s, h) => s + (h.latency_ms as number), 0) / lat.length)
               : null,
           };
         });
@@ -364,7 +365,7 @@ class FakeStmt {
         t30: win(d30).length,
         u30: win(d30).filter((h) => h.status === "up").length,
         avg_latency_24h: lat24.length
-          ? Math.round(lat24.reduce((s, h) => s + (h.latency_ms as number), 0) / lat24.length)
+          ? Math.trunc(lat24.reduce((s, h) => s + (h.latency_ms as number), 0) / lat24.length)
           : null,
         max_latency_24h: lat24.length ? Math.max(...lat24.map((h) => h.latency_ms as number)) : null,
       }];
@@ -383,7 +384,7 @@ class FakeStmt {
         t7: win(d7).length,
         u7: win(d7).filter((h) => h.status === "up").length,
         avg_latency_24h: lat24.length
-          ? Math.round(lat24.reduce((s, h) => s + (h.latency_ms as number), 0) / lat24.length)
+          ? Math.trunc(lat24.reduce((s, h) => s + (h.latency_ms as number), 0) / lat24.length)
           : null,
       }];
     }

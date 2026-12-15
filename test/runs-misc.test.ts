@@ -80,6 +80,28 @@ describe("runs 路由", () => {
     expect(exact.data.has_more).toBe(false);
   });
 
+  it("page 参数取整并设上限：小数、超大、非法值都不报错", async () => {
+    const get = async (q: string) => {
+      const res = await runRoutes.request(`/?${q}`, {}, env);
+      expect(res.status).toBe(200);
+      return (await res.json()) as { data: { page: number; rows: unknown[] } };
+    };
+    // 小数页码向下取整（旧行为返回 page=1.5、offset=25）
+    const frac = await get("page=1.5");
+    expect(frac.data.page).toBe(1);
+    expect(frac.data.rows).toHaveLength(3);
+    // 超大 page 钳到上限，不再让 offset 超 int64 触发 500
+    const huge = await get("page=999999999999999999999");
+    expect(huge.data.page).toBe(100_000);
+    expect(huge.data.rows).toHaveLength(0);
+    // 既有处理不回归：0、负数、非数字都回落第 1 页
+    for (const q of ["page=0", "page=-3", "page=abc"]) {
+      const r = await get(q);
+      expect(r.data.page).toBe(1);
+      expect(r.data.rows).toHaveLength(3);
+    }
+  });
+
   it("latest-by-job 每任务取最新一条并按触发时间倒序", async () => {
     db.jobs.push({ id: 2, name: "job2", account_id: 1, repo: "a/c", trigger_type: "workflow_dispatch", workflow_id: "y.yml", event_type: null, ref: "main", inputs_json: null, schedule_json: "{}", enabled: 1, next_run_at: 0, last_run_at: null, created_at: 0, updated_at: 0 });
     db.jobs.push({ id: 3, name: "job3-无记录", account_id: 1, repo: "a/d", trigger_type: "workflow_dispatch", workflow_id: "z.yml", event_type: null, ref: "main", inputs_json: null, schedule_json: "{}", enabled: 1, next_run_at: 0, last_run_at: null, created_at: 0, updated_at: 0 });
