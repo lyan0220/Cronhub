@@ -31,15 +31,18 @@ statusRoutes.get("/:slug", async (c) => {
       const m = await c.env.DB.prepare("SELECT * FROM monitors WHERE id=?").bind(id).first<MonitorRow>();
       if (!m || m.enabled !== 1) return null; // 停用的监控自动从公开页消失
       const [stats, beatsRows] = await Promise.all([
+        // 一次聚合扫完 7 天窗，24h 指标条件聚合在同一遍算出（旧版 5 个
+        // 子查询重复扫同一窗口；公开页每个访客标签页 30 秒触发一次）。
         c.env.DB.prepare(
           `SELECT
-             (SELECT COUNT(*) FROM heartbeats WHERE monitor_id=? AND created_at>=?) AS t24,
-             (SELECT COUNT(*) FROM heartbeats WHERE monitor_id=? AND created_at>=? AND status='up') AS u24,
-             (SELECT COUNT(*) FROM heartbeats WHERE monitor_id=? AND created_at>=?) AS t7,
-             (SELECT COUNT(*) FROM heartbeats WHERE monitor_id=? AND created_at>=? AND status='up') AS u7,
-             (SELECT CAST(AVG(latency_ms) AS INTEGER) FROM heartbeats WHERE monitor_id=? AND created_at>=? AND status='up') AS avg_latency_24h`,
+             COALESCE(SUM(created_at>=?), 0) AS t24,
+             COALESCE(SUM(created_at>=? AND status='up'), 0) AS u24,
+             COUNT(*) AS t7,
+             COALESCE(SUM(status='up'), 0) AS u7,
+             CAST(AVG(CASE WHEN created_at>=? AND status='up' THEN latency_ms END) AS INTEGER) AS avg_latency_24h
+           FROM heartbeats WHERE monitor_id=? AND created_at>=?`,
         )
-          .bind(id, now - DAY, id, now - DAY, id, now - 7 * DAY, id, now - 7 * DAY, id, now - DAY)
+          .bind(now - DAY, now - DAY, now - DAY, id, now - 7 * DAY)
           .first<Record<string, number>>(),
         c.env.DB.prepare(
           "SELECT id, created_at, status, http_status, latency_ms, error_message FROM heartbeats WHERE monitor_id=? ORDER BY created_at DESC, id DESC LIMIT ?",

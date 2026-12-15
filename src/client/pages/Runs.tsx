@@ -57,7 +57,8 @@ export default function Runs() {
   const detailId = useId();
   const [params, setParams] = useSearchParams();
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [total, setTotal] = useState(0);
+  // 服务端不再返回精确总数（COUNT 全表扫描），只给 has_more 探下一页
+  const [hasMore, setHasMore] = useState(false);
   const [rows, setRows] = useState<Run[] | null>(null); // null = 加载中
   const [expanded, setExpanded] = useState<number | null>(null);
   // 清理后必须重拉列表：筛选与页码都在 URL 里，若清理时已经在第 1 页，
@@ -104,8 +105,8 @@ export default function Runs() {
   useEffect(() => {
     let alive = true;
     setRows(null);
-    get<{ total: number; rows: Run[] }>(`/api/runs?${runsQuery()}`)
-      .then(d => { if (!alive) return; setTotal(d.total); setRows(d.rows); })
+    get<{ has_more: boolean; rows: Run[] }>(`/api/runs?${runsQuery()}`)
+      .then(d => { if (!alive) return; setHasMore(d.has_more); setRows(d.rows); })
       .catch(e => { if (!alive) return; setRows([]); toast(errText(e), "err"); });
     return () => { alive = false; };
   }, [jobId, status, page, nonce]);
@@ -117,19 +118,18 @@ export default function Runs() {
   const currentQuery = useRef(queryKey);
   currentQuery.current = queryKey;
   useAutoRefresh(() => {
-    get<{ total: number; rows: Run[] }>(`/api/runs?${runsQuery()}`)
-      .then(d => { if (alive.current && currentQuery.current === queryKey) { setTotal(d.total); setRows(d.rows); } })
+    get<{ has_more: boolean; rows: Run[] }>(`/api/runs?${runsQuery()}`)
+      .then(d => { if (alive.current && currentQuery.current === queryKey) { setHasMore(d.has_more); setRows(d.rows); } })
       .catch(() => {});
   }, 30_000, !cleanupOpen);
 
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const from = (page - 1) * PAGE_SIZE + 1;
 
   return (
     <div>
       <PageHeader
         title="运行记录"
-        description={`共 ${total} 条，自动保留最近 ${retention} 天。`}
+        description={`自动保留最近 ${retention} 天。`}
         action={
           // 打开清理对话框（自动保留期配置 + 按天数/范围立即清理）。
           // 用 danger：入口主操作是破坏性清理，不该被讲成推荐的下一步。
@@ -293,20 +293,17 @@ export default function Runs() {
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm">
         <p className="text-fg-muted tabular-nums">
-          {total === 0
+          {!rows || rows.length === 0
             ? "第 0 条"
-            : from > total
-              // 手写 URL 给了越界页码：这一页没有数据，别渲染「第 4901–12 条」这种句子
-              ? `共 ${total} 条`
-              : `第 ${from}–${Math.min(page * PAGE_SIZE, total)} 条，共 ${total} 条`}
+            : `第 ${from}–${from + rows.length - 1} 条`}
         </p>
         <div className="flex items-center gap-2">
           <Button variant="secondary" size="sm" disabled={page <= 1}
             onClick={() => patch({ page: String(page - 1) })}
             icon={<ChevronLeft className="size-4" />}>上一页</Button>
-          <span className="tabular-nums text-fg-muted">{page} / {totalPages}</span>
+          <span className="tabular-nums text-fg-muted">第 {page} 页</span>
           {/* 「下一页」的箭头要在文字右侧，所以写在 children 里而不是走 icon prop */}
-          <Button variant="secondary" size="sm" disabled={page >= totalPages}
+          <Button variant="secondary" size="sm" disabled={!hasMore}
             onClick={() => patch({ page: String(page + 1) })}>
             下一页<ChevronRight className="size-4" />
           </Button>

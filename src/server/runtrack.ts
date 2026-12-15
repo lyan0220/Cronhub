@@ -245,15 +245,20 @@ async function matchRun(
   now: number,
 ): Promise<WorkflowRunSummary | null> {
   const windowStart = row.triggered_at - CREATED_BEFORE_MS;
-  // 排除已占用：查同 repo 其他 runs 行已绑定的 gh_run_id。
+  // 排除已占用：查同 repo 其他 runs 行已绑定的 gh_run_id。只查近 48 小时
+  // 触发的行：候选 run 的 created_at 不早于本行 triggered_at-2 分钟，而本行
+  // 只在触发后 24 小时追踪窗口内被匹配；48 小时前触发的行即使绑过 run，
+  // 那个 run 的 created_at 也早于候选窗口，不可能与候选冲突。加时间窗后
+  // 每 job 只扫 idx_runs_job 的近 48 小时段，不再拉全部历史（配合
+  // idx_jobs_repo 按 repo 定位 jobs，见迁移 6）。
   let taken: Set<number>;
   try {
     const takenRows = await env.DB.prepare(
       `SELECT DISTINCT r2.gh_run_id AS gid FROM runs r2
        JOIN jobs j2 ON r2.job_id = j2.id
-       WHERE r2.gh_run_id IS NOT NULL AND j2.repo = ?`,
+       WHERE r2.gh_run_id IS NOT NULL AND j2.repo = ? AND r2.triggered_at > ?`,
     )
-      .bind(row.repo)
+      .bind(row.repo, now - 2 * TRACK_WINDOW_MS)
       .all<{ gid: number }>();
     taken = new Set((takenRows.results ?? []).map((r) => r.gid));
   } catch {
