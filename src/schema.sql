@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 -- 调度器每轮查询到期任务，按 enabled 和 next_run_at 筛选。
 CREATE INDEX IF NOT EXISTS idx_jobs_due ON jobs(enabled, next_run_at);
+-- runtrack 按 repo 查同仓库已占用的 gh_run_id，避免扫全部 jobs。
+CREATE INDEX IF NOT EXISTS idx_jobs_repo ON jobs(repo);
+-- 删账号时按 account_id 级联删任务，避免扫 jobs 全表。
+CREATE INDEX IF NOT EXISTS idx_jobs_account ON jobs(account_id);
 
 -- 每次任务触发一条；workflow 真实执行结果由 runtrack 轮询器回填到 gh_* 列。
 CREATE TABLE IF NOT EXISTS runs (
@@ -123,6 +127,9 @@ CREATE TABLE IF NOT EXISTS monitors (
 );
 -- 调度器每轮查询到期监控，按 enabled 和 next_run_at 筛选。
 CREATE INDEX IF NOT EXISTS idx_monitors_due ON monitors(enabled, next_run_at);
+-- 删任务时把联动引用置空，按 on_down/on_up_job_id 查，避免扫 monitors 全表。
+CREATE INDEX IF NOT EXISTS idx_monitors_on_down ON monitors(on_down_job_id);
+CREATE INDEX IF NOT EXISTS idx_monitors_on_up ON monitors(on_up_job_id);
 
 -- 每次探测一条记录，按 settings.heartbeats_retention_days 定时清理。
 CREATE TABLE IF NOT EXISTS heartbeats (

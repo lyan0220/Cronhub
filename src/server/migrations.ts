@@ -130,6 +130,20 @@ const MIGRATIONS: Migration[] = [
       )`,
     ],
   },
+  {
+    // D1 读取行数优化（查询审计）：runtrack 查同 repo 已占用 gh_run_id 时
+    // jobs.repo 无索引会扫全部 jobs 并拉出其全部 runs 历史；其余三个是删
+    // 账号/删任务级联语句的小表索引，顺手补齐。均为 IF NOT EXISTS，
+    // 新库经 schema.sql 建表后重复执行无害。
+    id: 6,
+    name: "d1-read-indexes",
+    statements: [
+      "CREATE INDEX IF NOT EXISTS idx_jobs_repo ON jobs(repo)",
+      "CREATE INDEX IF NOT EXISTS idx_jobs_account ON jobs(account_id)",
+      "CREATE INDEX IF NOT EXISTS idx_monitors_on_down ON monitors(on_down_job_id)",
+      "CREATE INDEX IF NOT EXISTS idx_monitors_on_up ON monitors(on_up_job_id)",
+    ],
+  },
 ];
 
 let migrated = false;

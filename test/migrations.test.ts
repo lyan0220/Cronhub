@@ -31,7 +31,7 @@ describe("ensureMigrated", () => {
     db.jobs.push(legacyJob());
     db.runs.push(legacyRun());
     await ensureMigrated(makeEnv(db));
-    expect(db.migrations).toEqual([1, 2, 3, 4, 5]);
+    expect(db.migrations).toEqual([1, 2, 3, 4, 5, 6]);
     expect(db.jobs[0].notify).toBe(0);
     expect(db.jobs[0].fail_streak).toBe(0);
     expect(db.jobs[0].timezone).toBeNull();
@@ -47,7 +47,7 @@ describe("ensureMigrated", () => {
     db.jobs.push(legacyJob());
     db.settings.set("notify_config", JSON.stringify({ type: "wecom", url: "https://qyapi/old", auto_pause_threshold: 3 }));
     await ensureMigrated(makeEnv(db));
-    expect(db.migrations).toEqual([1, 2, 3, 4, 5]);
+    expect(db.migrations).toEqual([1, 2, 3, 4, 5, 6]);
     expect(db.channels).toHaveLength(1);
     expect(db.channels[0]).toMatchObject({ name: "默认渠道", type: "wecom", url: "https://qyapi/old" });
     expect(db.settings.get("notify_auto_pause_threshold")).toBe("3");
@@ -66,7 +66,7 @@ describe("ensureMigrated", () => {
     const env = makeEnv(db);
     await ensureMigrated(env);
     await ensureMigrated(env); // 不应再执行 ALTER / 重复写迁移行 / 重复建渠道
-    expect(db.migrations).toEqual([1, 2, 3, 4, 5]);
+    expect(db.migrations).toEqual([1, 2, 3, 4, 5, 6]);
     expect(db.channels).toHaveLength(0);
   });
 
@@ -74,7 +74,7 @@ describe("ensureMigrated", () => {
     const db = new FakeD1();
     db.migrations.push(1, 2, 3, 4, 5);
     await ensureMigrated(makeEnv(db));
-    expect(db.migrations).toEqual([1, 2, 3, 4, 5]);
+    expect(db.migrations).toEqual([1, 2, 3, 4, 5, 6]);
   });
 
   it("ALTER 撞上已存在的列（新库经 schema.sql 建表）按已生效处理", async () => {
@@ -86,7 +86,7 @@ describe("ensureMigrated", () => {
       gh_run_id: null, gh_state: null, gh_conclusion: null, gh_run_url: null, gh_completed_at: null,
     });
     await ensureMigrated(makeEnv(db));
-    expect(db.migrations).toEqual([1, 2, 3, 4, 5]);
+    expect(db.migrations).toEqual([1, 2, 3, 4, 5, 6]);
     expect(db.jobs[0].timezone).toBe("UTC"); // 未被默认值覆盖
     expect(db.runs[0].gh_state).toBeNull();
   });

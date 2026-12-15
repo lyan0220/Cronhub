@@ -173,23 +173,35 @@ async function assertLinkJobsExist(env: Env, ids: Array<number | null>): Promise
 
 monitorRoutes.get("/", async (c) => {
   const now = Date.now();
+  // heartbeats 统计一次聚合扫完 7 天窗（24h 指标用条件聚合在同一遍算出），
+  // 不再每监控 5 个相关子查询把同一时间窗重复扫 5 遍。无心跳的监控
+  // LEFT JOIN 不到行，计数 COALESCE 成 0、平均延迟保持 null，与旧版一致。
   const rows = await c.env.DB.prepare(
     `SELECT m.*,
        jd.name AS on_down_job_name,
        ju.name AS on_up_job_name,
        (SELECT status FROM heartbeats h WHERE h.monitor_id=m.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_status,
        (SELECT created_at FROM heartbeats h WHERE h.monitor_id=m.id ORDER BY created_at DESC, id DESC LIMIT 1) AS last_heartbeat_at,
-       (SELECT COUNT(*) FROM heartbeats h WHERE h.monitor_id=m.id AND h.created_at>=?) AS hb_24h_total,
-       (SELECT COUNT(*) FROM heartbeats h WHERE h.monitor_id=m.id AND h.created_at>=? AND h.status='up') AS hb_24h_up,
-       (SELECT COUNT(*) FROM heartbeats h WHERE h.monitor_id=m.id AND h.created_at>=?) AS hb_7d_total,
-       (SELECT COUNT(*) FROM heartbeats h WHERE h.monitor_id=m.id AND h.created_at>=? AND h.status='up') AS hb_7d_up,
-       (SELECT CAST(AVG(h.latency_ms) AS INTEGER) FROM heartbeats h WHERE h.monitor_id=m.id AND h.created_at>=? AND h.status='up') AS avg_latency_24h
+       COALESCE(hb.hb_24h_total, 0) AS hb_24h_total,
+       COALESCE(hb.hb_24h_up, 0) AS hb_24h_up,
+       COALESCE(hb.hb_7d_total, 0) AS hb_7d_total,
+       COALESCE(hb.hb_7d_up, 0) AS hb_7d_up,
+       hb.avg_latency_24h AS avg_latency_24h
      FROM monitors m
      LEFT JOIN jobs jd ON m.on_down_job_id=jd.id
      LEFT JOIN jobs ju ON m.on_up_job_id=ju.id
+     LEFT JOIN (
+       SELECT monitor_id,
+         SUM(created_at>=?) AS hb_24h_total,
+         SUM(created_at>=? AND status='up') AS hb_24h_up,
+         COUNT(*) AS hb_7d_total,
+         SUM(status='up') AS hb_7d_up,
+         CAST(AVG(CASE WHEN created_at>=? AND status='up' THEN latency_ms END) AS INTEGER) AS avg_latency_24h
+       FROM heartbeats WHERE created_at>=? GROUP BY monitor_id
+     ) hb ON hb.monitor_id=m.id
      ORDER BY m.enabled DESC, m.id DESC`,
   )
-    .bind(now - DAY, now - DAY, now - 7 * DAY, now - 7 * DAY, now - DAY)
+    .bind(now - DAY, now - DAY, now - DAY, now - 7 * DAY)
     .all();
   const list = await Promise.all((rows.results ?? []).map(async (r) => {
     const row = r as Record<string, unknown>;
@@ -366,18 +378,22 @@ monitorRoutes.get("/:id/stats", async (c) => {
   const id = parseIdParam(c);
   if (id === null) return c.json({ ok: false, error: "id 必须是正整数" }, 400);
   const now = Date.now();
+  // 一次聚合扫完 30 天窗，24h/7d 指标条件聚合在同一遍算出（旧版 8 个
+  // 子查询把各窗口重复扫）。无心跳时聚合仍返回一行：COUNT=0、SUM 经
+  // COALESCE 为 0、AVG/MAX 为 null，与旧版逐值一致。
   const row = await c.env.DB.prepare(
     `SELECT
-       (SELECT COUNT(*) FROM heartbeats WHERE monitor_id=? AND created_at>=?) AS t24,
-       (SELECT COUNT(*) FROM heartbeats WHERE monitor_id=? AND created_at>=? AND status='up') AS u24,
-       (SELECT COUNT(*) FROM heartbeats WHERE monitor_id=? AND created_at>=?) AS t7,
-       (SELECT COUNT(*) FROM heartbeats WHERE monitor_id=? AND created_at>=? AND status='up') AS u7,
-       (SELECT COUNT(*) FROM heartbeats WHERE monitor_id=? AND created_at>=?) AS t30,
-       (SELECT COUNT(*) FROM heartbeats WHERE monitor_id=? AND created_at>=? AND status='up') AS u30,
-       (SELECT CAST(AVG(latency_ms) AS INTEGER) FROM heartbeats WHERE monitor_id=? AND created_at>=? AND status='up') AS avg_latency_24h,
-       (SELECT MAX(latency_ms) FROM heartbeats WHERE monitor_id=? AND created_at>=? AND status='up') AS max_latency_24h`,
+       COALESCE(SUM(created_at>=?), 0) AS t24,
+       COALESCE(SUM(created_at>=? AND status='up'), 0) AS u24,
+       COALESCE(SUM(created_at>=?), 0) AS t7,
+       COALESCE(SUM(created_at>=? AND status='up'), 0) AS u7,
+       COUNT(*) AS t30,
+       COALESCE(SUM(status='up'), 0) AS u30,
+       CAST(AVG(CASE WHEN created_at>=? AND status='up' THEN latency_ms END) AS INTEGER) AS avg_latency_24h,
+       MAX(CASE WHEN created_at>=? AND status='up' THEN latency_ms END) AS max_latency_24h
+     FROM heartbeats WHERE monitor_id=? AND created_at>=?`,
   )
-    .bind(id, now - DAY, id, now - DAY, id, now - 7 * DAY, id, now - 7 * DAY, id, now - 30 * DAY, id, now - 30 * DAY, id, now - DAY, id, now - DAY)
+    .bind(now - DAY, now - DAY, now - 7 * DAY, now - 7 * DAY, now - DAY, now - DAY, id, now - 30 * DAY)
     .first<Record<string, number>>();
   const s = row ?? {};
   const pct = (t: number, u: number) => (t > 0 ? Math.round((u / t) * 100) : null);

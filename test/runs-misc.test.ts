@@ -20,8 +20,8 @@ beforeEach(() => {
 describe("runs 路由", () => {
   it("列表按时间倒序并带 job_name", async () => {
     const res = await runRoutes.request("/", {}, env);
-    const json = (await res.json()) as { data: { total: number; rows: Array<{ id: number; job_name: string | null }> } };
-    expect(json.data.total).toBe(3);
+    const json = (await res.json()) as { data: { has_more: boolean; rows: Array<{ id: number; job_name: string | null }> } };
+    expect(json.data.has_more).toBe(false);
     expect(json.data.rows).toHaveLength(3);
     expect(json.data.rows[0].id).toBe(3);
     expect(json.data.rows[0].job_name).toBeNull();
@@ -29,36 +29,91 @@ describe("runs 路由", () => {
   });
   it("按 job_id 筛选", async () => {
     const res = await runRoutes.request("/?job_id=1", {}, env);
-    const json = (await res.json()) as { data: { total: number } };
-    expect(json.data.total).toBe(2);
+    const json = (await res.json()) as { data: { has_more: boolean; rows: unknown[] } };
+    expect(json.data.has_more).toBe(false);
+    expect(json.data.rows).toHaveLength(2);
   });
   it("status=success 只返回成功记录", async () => {
     const res = await runRoutes.request("/?status=success", {}, env);
-    const json = (await res.json()) as { data: { total: number; rows: Array<{ id: number; status: string }> } };
-    expect(json.data.total).toBe(2);
+    const json = (await res.json()) as { data: { has_more: boolean; rows: Array<{ id: number; status: string }> } };
+    expect(json.data.rows).toHaveLength(2);
     expect(json.data.rows.map((r) => r.id)).toEqual([3, 1]);
     expect(json.data.rows.every((r) => r.status === "success")).toBe(true);
   });
   it("status=failed 只返回失败记录", async () => {
     const res = await runRoutes.request("/?status=failed", {}, env);
-    const json = (await res.json()) as { data: { total: number; rows: Array<{ id: number; status: string }> } };
-    expect(json.data.total).toBe(1);
+    const json = (await res.json()) as { data: { has_more: boolean; rows: Array<{ id: number; status: string }> } };
+    expect(json.data.rows).toHaveLength(1);
     expect(json.data.rows.map((r) => r.id)).toEqual([2]);
     expect(json.data.rows[0].status).toBe("failed");
   });
   it("无 status 返回全部记录", async () => {
     const res = await runRoutes.request("/", {}, env);
-    const json = (await res.json()) as { data: { total: number; rows: unknown[] } };
-    expect(json.data.total).toBe(3);
+    const json = (await res.json()) as { data: { has_more: boolean; rows: unknown[] } };
+    expect(json.data.has_more).toBe(false);
     expect(json.data.rows).toHaveLength(3);
   });
   it("status 与 job_id 组合过滤", async () => {
     const res = await runRoutes.request("/?job_id=1&status=failed", {}, env);
-    const json = (await res.json()) as { data: { total: number; rows: Array<{ id: number; job_id: number; status: string }> } };
-    expect(json.data.total).toBe(1);
+    const json = (await res.json()) as { data: { has_more: boolean; rows: Array<{ id: number; job_id: number; status: string }> } };
+    expect(json.data.rows).toHaveLength(1);
     expect(json.data.rows.map((r) => r.id)).toEqual([2]);
     expect(json.data.rows[0].job_id).toBe(1);
     expect(json.data.rows[0].status).toBe("failed");
+  });
+
+  it("分页用 has_more 探下一页：满页有下一页、末页没有", async () => {
+    // 造 60 条（加上夹具 3 条共 63）：第 1 页 50 条 has_more，第 2 页 13 条无
+    for (let i = 0; i < 60; i++) {
+      db.runs.push({ id: 100 + i, job_id: 1, triggered_at: 1000 + i, source: "schedule", status: "success", http_status: 204, error_message: null });
+    }
+    const p1 = (await (await runRoutes.request("/?page=1", {}, env)).json()) as { data: { has_more: boolean; rows: unknown[] } };
+    expect(p1.data.rows).toHaveLength(50);
+    expect(p1.data.has_more).toBe(true);
+    const p2 = (await (await runRoutes.request("/?page=2", {}, env)).json()) as { data: { has_more: boolean; rows: unknown[] } };
+    expect(p2.data.rows).toHaveLength(13);
+    expect(p2.data.has_more).toBe(false);
+    // 恰好整页（50 条）时 has_more 为 false，不多出一页空页
+    db.runs = db.runs.slice(0, 50);
+    const exact = (await (await runRoutes.request("/?page=1", {}, env)).json()) as { data: { has_more: boolean; rows: unknown[] } };
+    expect(exact.data.rows).toHaveLength(50);
+    expect(exact.data.has_more).toBe(false);
+  });
+
+  it("page 参数取整并设上限：小数、超大、非法值都不报错", async () => {
+    const get = async (q: string) => {
+      const res = await runRoutes.request(`/?${q}`, {}, env);
+      expect(res.status).toBe(200);
+      return (await res.json()) as { data: { page: number; rows: unknown[] } };
+    };
+    // 小数页码向下取整（旧行为返回 page=1.5、offset=25）
+    const frac = await get("page=1.5");
+    expect(frac.data.page).toBe(1);
+    expect(frac.data.rows).toHaveLength(3);
+    // 超大 page 钳到上限，不再让 offset 超 int64 触发 500
+    const huge = await get("page=999999999999999999999");
+    expect(huge.data.page).toBe(100_000);
+    expect(huge.data.rows).toHaveLength(0);
+    // 既有处理不回归：0、负数、非数字都回落第 1 页
+    for (const q of ["page=0", "page=-3", "page=abc"]) {
+      const r = await get(q);
+      expect(r.data.page).toBe(1);
+      expect(r.data.rows).toHaveLength(3);
+    }
+  });
+
+  it("latest-by-job 每任务取最新一条并按触发时间倒序", async () => {
+    db.jobs.push({ id: 2, name: "job2", account_id: 1, repo: "a/c", trigger_type: "workflow_dispatch", workflow_id: "y.yml", event_type: null, ref: "main", inputs_json: null, schedule_json: "{}", enabled: 1, next_run_at: 0, last_run_at: null, created_at: 0, updated_at: 0 });
+    db.jobs.push({ id: 3, name: "job3-无记录", account_id: 1, repo: "a/d", trigger_type: "workflow_dispatch", workflow_id: "z.yml", event_type: null, ref: "main", inputs_json: null, schedule_json: "{}", enabled: 1, next_run_at: 0, last_run_at: null, created_at: 0, updated_at: 0 });
+    db.runs.push(
+      { id: 10, job_id: 2, triggered_at: 150, source: "schedule", status: "success", http_status: 204, error_message: null },
+      { id: 11, job_id: 2, triggered_at: 250, source: "manual", status: "failed", http_status: 500, error_message: "x" },
+    );
+    const res = await runRoutes.request("/latest-by-job", {}, env);
+    const json = (await res.json()) as { data: { rows: Array<{ id: number; job_id: number; job_name: string }> } };
+    // job1 最新 id2(200)、job2 最新 id11(250)；无记录的 job3 与孤儿 run(id3,job 9) 不出现
+    expect(json.data.rows.map((r) => r.id)).toEqual([11, 2]);
+    expect(json.data.rows.map((r) => r.job_name)).toEqual(["job2", "job1"]);
   });
 
   describe("统一状态筛选（兼容旧 gh 参数）", () => {
@@ -98,9 +153,9 @@ describe("runs 路由", () => {
     async function expectFilter(query: string, ids: number[]) {
       const res = await runRoutes.request(`/${query ? `?${query}` : ""}`, {}, env);
       expect(res.status).toBe(200);
-      const json = (await res.json()) as { ok: boolean; data: { total: number; rows: Array<{ id: number }> } };
+      const json = (await res.json()) as { ok: boolean; data: { has_more: boolean; rows: Array<{ id: number }> } };
       expect(json.ok).toBe(true);
-      expect(json.data.total).toBe(ids.length);
+      expect(json.data.has_more).toBe(false);
       expect(json.data.rows.map((r) => r.id)).toEqual(ids);
     }
 
@@ -208,6 +263,30 @@ describe("misc 路由", () => {
     const res2 = await miscRoutes.request("/stats", {}, env);
     const json2 = (await res2.json()) as { data: { scheduler_last_run_at: number | null } };
     expect(json2.data.scheduler_last_run_at).toBe(123456);
+  });
+  it("stats 的 runs 聚合：今日/24h 失败/7d 成功率逐值正确", async () => {
+    const now = Date.now();
+    const H = 3600 * 1000;
+    db.runs.push(
+      // 近 24h：触发失败 1、workflow 失败 1、workflow 成功 1
+      { id: 20, job_id: 1, triggered_at: now - H, source: "schedule", status: "failed", http_status: 500, error_message: "x" },
+      { id: 21, job_id: 1, triggered_at: now - 2 * H, source: "schedule", status: "success", http_status: 204, error_message: null, gh_state: "done", gh_conclusion: "failure" },
+      { id: 22, job_id: 1, triggered_at: now - 3 * H, source: "schedule", status: "success", http_status: 204, error_message: null, gh_state: "done", gh_conclusion: "success" },
+      // 3 天前（7d 内、24h 外）：workflow 成功 1，不进 24h 计数
+      { id: 23, job_id: 1, triggered_at: now - 72 * H, source: "schedule", status: "success", http_status: 204, error_message: null, gh_state: "done", gh_conclusion: "success" },
+      // 10 天前（7d 外）：不进任何窗口
+      { id: 24, job_id: 1, triggered_at: now - 240 * H, source: "schedule", status: "success", http_status: 204, error_message: null, gh_state: "done", gh_conclusion: "failure" },
+    );
+    const res = await miscRoutes.request("/stats", {}, env);
+    const json = (await res.json()) as { data: Record<string, number | null> };
+    expect(json.data.failed_24h).toBe(1);
+    expect(json.data.gh_failed_24h).toBe(1);
+    expect(json.data.gh_done_7d).toBe(3);
+    expect(json.data.gh_success_7d).toBe(2);
+    expect(json.data.success_rate_7d).toBe(67);
+    // today_runs 取决于本地日界：至少包含近 1 小时那条，至多近 24h 三条
+    expect(json.data.today_runs).toBeGreaterThanOrEqual(1);
+    expect(json.data.today_runs).toBeLessThanOrEqual(3);
   });
   it("cron/preview 返回 5 个时间与描述", async () => {
     const rule = encodeURIComponent(JSON.stringify({ type: "interval", mode: "fixed", value: 30, unit: "m" }));

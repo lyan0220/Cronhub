@@ -141,7 +141,9 @@ class FakeStmt {
     if (/SELECT DISTINCT r2\.gh_run_id AS gid FROM runs r2/.test(s)) {
       const repoJobIds = new Set(db.jobs.filter((j) => j.repo === p[0]).map((j) => j.id));
       const gids = new Set<number>();
-      for (const r of db.runs) if (repoJobIds.has(r.job_id) && typeof r.gh_run_id === "number") gids.add(r.gh_run_id);
+      for (const r of db.runs)
+        if (repoJobIds.has(r.job_id) && typeof r.gh_run_id === "number" && (r.triggered_at as number) > (p[1] as number))
+          gids.add(r.gh_run_id);
       return [...gids].map((gid) => ({ gid }));
     }
     if (/UPDATE jobs SET next_run_at=\?, updated_at=\? WHERE id=\? AND next_run_at=\? AND enabled=1/.test(s)) {
@@ -316,7 +318,7 @@ class FakeStmt {
     // 监控列表：聚合列在 JS 侧计算，语义与 SQL 标量子查询一致
     if (/SELECT m\.\*, jd\.name AS on_down_job_name/.test(s)) {
       const d24 = p[0] as number;
-      const d7 = p[2] as number;
+      const d7 = p[3] as number;
       return [...db.monitors]
         .sort((a, b) =>
           /ORDER BY m\.enabled DESC/.test(s)
@@ -339,24 +341,21 @@ class FakeStmt {
             hb_24h_up: t24.filter((h) => h.status === "up").length,
             hb_7d_total: t7.length,
             hb_7d_up: t7.filter((h) => h.status === "up").length,
+            // 真实 SQL 是 CAST(AVG(...) AS INTEGER) 截断，不是四舍五入
             avg_latency_24h: lat.length
-              ? Math.round(lat.reduce((s, h) => s + (h.latency_ms as number), 0) / lat.length)
+              ? Math.trunc(lat.reduce((s, h) => s + (h.latency_ms as number), 0) / lat.length)
               : null,
           };
         });
     }
-    // 监控详情统计：绑定顺序 id/d24/id/d24/id/d7/id/d7/id/d30/id/d30/id/d24/id/d24
-    if (/SELECT \(SELECT COUNT\(\*\) FROM heartbeats WHERE monitor_id=\?/.test(s)) {
-      const mid = p[0] as number;
-      const d24 = p[1] as number;
-      const d7 = p[5] as number;
-      const d30 = p[9] as number;
+    // 监控详情统计（一次聚合）：绑定顺序 d24/d24/d7/d7/d24/d24/id/d30
+    if (/AS t30/.test(s) && /FROM heartbeats WHERE monitor_id=\?/.test(s)) {
+      const d24 = p[0] as number;
+      const d7 = p[2] as number;
+      const mid = p[6] as number;
+      const d30 = p[7] as number;
       const hbs = db.heartbeats.filter((h) => h.monitor_id === mid);
       const win = (from: number) => hbs.filter((h) => (h.created_at as number) >= from);
-      const pct = (from: number) => {
-        const t = win(from);
-        return t.length ? Math.round((t.filter((h) => h.status === "up").length / t.length) * 100) : null;
-      };
       const lat24 = win(d24).filter((h) => h.status === "up" && typeof h.latency_ms === "number");
       return [{
         t24: win(d24).length,
@@ -366,9 +365,27 @@ class FakeStmt {
         t30: win(d30).length,
         u30: win(d30).filter((h) => h.status === "up").length,
         avg_latency_24h: lat24.length
-          ? Math.round(lat24.reduce((s, h) => s + (h.latency_ms as number), 0) / lat24.length)
+          ? Math.trunc(lat24.reduce((s, h) => s + (h.latency_ms as number), 0) / lat24.length)
           : null,
         max_latency_24h: lat24.length ? Math.max(...lat24.map((h) => h.latency_ms as number)) : null,
+      }];
+    }
+    // 公开状态页统计（一次聚合）：绑定顺序 d24/d24/d24/id/d7
+    if (/AS t24/.test(s) && /FROM heartbeats WHERE monitor_id=\?/.test(s)) {
+      const d24 = p[0] as number;
+      const mid = p[3] as number;
+      const d7 = p[4] as number;
+      const hbs = db.heartbeats.filter((h) => h.monitor_id === mid);
+      const win = (from: number) => hbs.filter((h) => (h.created_at as number) >= from);
+      const lat24 = win(d24).filter((h) => h.status === "up" && typeof h.latency_ms === "number");
+      return [{
+        t24: win(d24).length,
+        u24: win(d24).filter((h) => h.status === "up").length,
+        t7: win(d7).length,
+        u7: win(d7).filter((h) => h.status === "up").length,
+        avg_latency_24h: lat24.length
+          ? Math.trunc(lat24.reduce((s, h) => s + (h.latency_ms as number), 0) / lat24.length)
+          : null,
       }];
     }
 
@@ -514,9 +531,25 @@ class FakeStmt {
     }
 
     // ---- runs 路由 ----
-    if (/SELECT COUNT\(\*\) AS cnt FROM runs/.test(s)) {
-      const rows = this.filterRuns();
-      return [{ cnt: rows.length }];
+    // latest-by-job：以 jobs 为驱动逐任务取最新一条（无 runs 的任务不出现）
+    if (/FROM jobs j JOIN runs latest ON latest\.id/.test(s)) {
+      const out: Row[] = [];
+      for (const j of db.jobs) {
+        const mine = db.runs
+          .filter((r) => r.job_id === j.id)
+          .sort((a, b) => (b.triggered_at as number) - (a.triggered_at as number) || (b.id as number) - (a.id as number));
+        if (mine.length) out.push({ ...mine[0], job_name: j.name });
+      }
+      return out
+        .sort((a, b) => (b.triggered_at as number) - (a.triggered_at as number) || (b.id as number) - (a.id as number))
+        .slice(0, 10)
+        .map((r) => ({
+          id: r.id, job_id: r.job_id, triggered_at: r.triggered_at, source: r.source,
+          status: r.status, http_status: r.http_status, error_message: r.error_message,
+          gh_run_id: r.gh_run_id ?? null, gh_state: r.gh_state ?? null,
+          gh_conclusion: r.gh_conclusion ?? null, gh_run_url: r.gh_run_url ?? null,
+          gh_completed_at: r.gh_completed_at ?? null, job_name: r.job_name,
+        }));
     }
     if (/SELECT r\.\*, j\.name AS job_name FROM runs r/.test(s)) {
       // 绑定顺序 (...binds, LIMIT, OFFSET)：倒数第 2 个是 LIMIT，最后一个是 OFFSET
@@ -605,7 +638,7 @@ class FakeStmt {
 
     // ---- stats ----
     if (/SELECT \(SELECT COUNT\(\*\) FROM accounts\) AS accounts/.test(s)) {
-      // 绑定顺序 [dayStart, now-24h, now-24h, weekAgo, weekAgo]
+      // 绑定顺序 [dayStart, now-24h, now-24h, weekAgo]（runs 一次聚合）
       const ghDone = db.runs.filter((r) => (r.triggered_at as number) >= p[3] && r.gh_state === "done");
       const ghSuccess = ghDone.filter((r) => r.gh_conclusion === "success");
       return [{

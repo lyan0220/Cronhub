@@ -130,6 +130,9 @@ export async function pollGhRuns(
 
   // repo 级去重：同 repo 多个待追踪行共享一次列表拉取（速率友好）。
   const repoListCache = new Map<string, WorkflowRunSummary[] | null>();
+  // 同 repo 的已占用 gh_run_id 集合整轮只查一次（见 matchRun）：匹配成功
+  // 即回填，避免同轮后续行重复绑定同一 run，也省掉每行一次占用查询。
+  const repoTakenCache = new Map<string, Set<number>>();
 
   // 逐行处理；行内异常消化，不影响其余行。
   for (const row of rows) {
@@ -166,7 +169,7 @@ export async function pollGhRuns(
           if (!res.ok) continue; // GitHub 侧异常：本轮跳过，下轮重试
         }
         if (!list) continue;
-        current = await matchRun(row, list, env, now);
+        current = await matchRun(row, list, env, now, repoTakenCache);
       }
 
       if (!current) continue; // 没匹配到：保持 waiting，下轮再试（窗口内）
@@ -243,21 +246,35 @@ async function matchRun(
   list: WorkflowRunSummary[],
   env: Env,
   now: number,
+  takenCache: Map<string, Set<number>>,
 ): Promise<WorkflowRunSummary | null> {
   const windowStart = row.triggered_at - CREATED_BEFORE_MS;
-  // 排除已占用：查同 repo 其他 runs 行已绑定的 gh_run_id。
-  let taken: Set<number>;
-  try {
-    const takenRows = await env.DB.prepare(
-      `SELECT DISTINCT r2.gh_run_id AS gid FROM runs r2
-       JOIN jobs j2 ON r2.job_id = j2.id
-       WHERE r2.gh_run_id IS NOT NULL AND j2.repo = ?`,
-    )
-      .bind(row.repo)
-      .all<{ gid: number }>();
-    taken = new Set((takenRows.results ?? []).map((r) => r.gid));
-  } catch {
-    taken = new Set(); // 查询失败时不做占用排除（宽松匹配优于放弃）
+  // 排除已占用：查同 repo 其他 runs 行已绑定的 gh_run_id。只查近
+  // 48 小时 + 2 分钟内触发的行：本行 triggered_at 最早可逼近 now-24h
+  // （追踪窗口下沿），候选 run 的 created_at 可低至 triggered_at-2 分钟；
+  // 占用行只要在候选 created_at 后 24 小时内完成匹配即可绑定它，故占用行
+  // triggered_at 可低至 now-48h-2min。窗口再窄就会漏掉这 2 分钟区间内的
+  // 占用行，同一 gh_run_id 可能被绑给两行。加时间窗后每 job 只扫
+  // idx_runs_job 的近 48 小时段，不再拉全部历史（配合 idx_jobs_repo 按
+  // repo 定位 jobs，见迁移 6）。
+  // 占用集合按 repo 整轮缓存：同 repo 多行只查一次；匹配成功即把新绑定的
+  // gh_run_id 回填进缓存（见函数尾），复刻原「每行现查 DB、能看到同轮
+  // 前面行绑定结果」的语义。查询失败不缓存，后续行仍可重试。
+  let taken = takenCache.get(row.repo);
+  if (!taken) {
+    try {
+      const takenRows = await env.DB.prepare(
+        `SELECT DISTINCT r2.gh_run_id AS gid FROM runs r2
+         JOIN jobs j2 ON r2.job_id = j2.id
+         WHERE r2.gh_run_id IS NOT NULL AND j2.repo = ? AND r2.triggered_at > ?`,
+      )
+        .bind(row.repo, now - 2 * TRACK_WINDOW_MS - CREATED_BEFORE_MS)
+        .all<{ gid: number }>();
+      taken = new Set((takenRows.results ?? []).map((r) => r.gid));
+      takenCache.set(row.repo, taken);
+    } catch {
+      taken = new Set(); // 查询失败时不做占用排除（宽松匹配优于放弃）
+    }
   }
 
   const candidates = list
@@ -284,5 +301,9 @@ async function matchRun(
       bestDelta = d;
     }
   }
+  // 选中即占用：调用方随后把 best.run_id 绑定到本行，回填缓存保证同轮
+  // 后续行（同 repo）不会再选同一 run。即使绑定写库失败，也只是本轮
+  // 保守地少匹配一条，下轮现查 DB 自然恢复，不会重复绑定。
+  taken.add(best.run_id);
   return best;
 }

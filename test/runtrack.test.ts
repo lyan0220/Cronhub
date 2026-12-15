@@ -180,6 +180,56 @@ describe("pollGhRuns", () => {
     expect(db.runs[1]).toMatchObject({ gh_state: "waiting", gh_run_id: null });
   });
 
+  it("占用窗口含 48h 前 2 分钟区间：极端边界的已占用 run 不重复绑定", async () => {
+    const { env, db } = await makeEnv();
+    addJob(db);
+    // 占用行 triggered_at 落在 (now-48h-2min, now-48h]：本行逼近追踪窗口
+    // 下沿（now-24h+1min）、候选 created_at 可低至 triggered_at-2min 时，
+    // 占用行正是在这个区间内绑定的，占用查询必须覆盖到它。
+    addRun(db, {
+      triggered_at: NOW - 2 * TRACK_WINDOW_MS - 60_000,
+      gh_state: "done", gh_run_id: 501, gh_conclusion: "failure",
+    });
+    addRun(db, { triggered_at: NOW - TRACK_WINDOW_MS + 60_000 });
+    const fetchFn = ghFetch([ghRun({
+      created_at: new Date(NOW - TRACK_WINDOW_MS - 60_000).toISOString(),
+    })]);
+
+    const r = await pollGhRuns(env, NOW, fetchFn);
+
+    expect(r.matched).toBe(0);
+    expect(db.runs[1]).toMatchObject({ gh_state: "waiting", gh_run_id: null });
+  });
+
+  it("同 repo 多行同轮只查一次占用集合，且不重复绑定", async () => {
+    const { env, db } = await makeEnv();
+    addJob(db); // job1
+    addJob(db, { name: "job2" }); // job2 同 repo
+    addJob(db, { name: "job3" }); // job3 同 repo
+    addRun(db, { job_id: 1, triggered_at: NOW - 70_000 });
+    addRun(db, { job_id: 2, triggered_at: NOW - 60_000 });
+    addRun(db, { job_id: 3, triggered_at: NOW - 50_000 });
+    // 列表两条 run：前两行各绑一条，第三行无未占用 run 保持 waiting
+    const fetchFn = ghFetch([
+      ghRun(),
+      ghRun({ id: 502, created_at: new Date(NOW - 65_000).toISOString(), html_url: "https://github.com/alice/repo1/actions/runs/502" }),
+    ]);
+    let takenQueries = 0;
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = (sql: string) => {
+      if (sql.includes("DISTINCT r2.gh_run_id")) takenQueries++;
+      return origPrepare(sql);
+    };
+
+    await pollGhRuns(env, NOW, fetchFn);
+
+    expect(takenQueries).toBe(1);
+    const bound = db.runs.map((r) => r.gh_run_id).filter((x) => x !== null);
+    expect(new Set(bound).size).toBe(bound.length);
+    expect(bound).toHaveLength(2);
+    expect(db.runs[2]).toMatchObject({ gh_state: "waiting", gh_run_id: null });
+  });
+
   it("workflow_dispatch 分支不匹配的 run 不绑定", async () => {
     const { env, db } = await makeEnv();
     addJob(db, { ref: "main" });
